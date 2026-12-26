@@ -2174,7 +2174,10 @@ namespace RB::Bodies
 			float                                     used = 0.f;
 		};
 		std::unordered_map<const void*, ReadMesh> g_reads;
-		constexpr std::size_t kMaxReads = 40, kMaxReadVerts = 300000;
+		// The cache is limited by vertices (roughly 100-150 bytes each with their triangles, so 100-150 MB when full).
+		// It was 40 meshes: two people in full gear are more than that, and kept throwing out each other's.
+		// The entry limit only stops a pile of tiny meshes.
+		constexpr std::size_t kMaxReads = 1024, kMaxReadVerts = 1000000, kMaxPieceVerts = 75000;
 
 		// the partition this piece is read from, and a check of its vertices (a body morph can rewrite them in place)
 		RE::NiSkinPartition* ReadSource(const Body& b, const void*& raw, std::uint64_t& hash)
@@ -2217,7 +2220,8 @@ namespace RB::Bodies
 		{
 			ReadMesh r;
 			auto* sp = ReadSource(b, r.raw, r.hash);
-			if (!sp || b.rest.size() > kMaxReadVerts / 4) return;
+			if (!sp || b.rest.size() > kMaxPieceVerts) return;
+			g_reads.erase(sp);   // (an older read of the same piece must not count against the limit)
 			std::size_t verts = b.rest.size();
 			for (auto& [k, x] : g_reads) verts += x.rest.size();
 			while (!g_reads.empty() && (g_reads.size() >= kMaxReads || verts > kMaxReadVerts)) {
@@ -2256,6 +2260,29 @@ namespace RB::Bodies
 		std::vector<std::unique_ptr<ReadJob>> g_readJobs;   // waiting or done, owned by the game thread
 		float g_readScanNext = 0.f;
 
+		// Pieces the worker could not read (too few triangles, or no reading poses right): they were read again on
+		// every scan, twice a second. Now 10 s later, then 20, 40 ... up to 5 minutes, or at once when the piece's
+		// vertices have changed. Only the read ahead waits: a hit still reads the piece itself.
+		struct FailedRead
+		{
+			const void*   raw = nullptr;
+			std::uint64_t hash = 0;
+			float         next = 0.f, wait = 0.f;
+		};
+		std::unordered_map<const void*, FailedRead> g_failedReads;   // by skin partition (never followed)
+
+		void NoteFailedRead(const ReadJob& j)
+		{
+			if (g_failedReads.size() >= 1024) g_failedReads.clear();
+			auto& f = g_failedReads[j.part.get()];
+			const bool same = f.raw == j.raw && f.hash == j.hash;
+			f.raw = j.raw;
+			f.hash = j.hash;
+			f.wait = same ? std::min(f.wait * 2.f, 300.f) : 10.f;
+			f.next = g_time + f.wait;
+			Dbg("read ahead: '{}' could not be read, next try in {:.0f} s", j.name, f.wait);
+		}
+
 		void StartReadWorker()
 		{
 			if (g_readWorker) return;
@@ -2290,7 +2317,9 @@ namespace RB::Bodies
 			for (auto it = g_readJobs.begin(); it != g_readJobs.end();) {
 				auto& j = **it;
 				if (!j.done.load(std::memory_order_acquire)) { ++it; continue; }
-				if (j.ok) {
+				if (!j.ok) NoteFailedRead(j);
+				else {
+					g_failedReads.erase(j.part.get());
 					const void* raw = nullptr;
 					std::uint64_t hash = 0;
 					auto* sp = ReadSource(*j.body, raw, hash);
@@ -2313,6 +2342,8 @@ namespace RB::Bodies
 					if (auto a = h.get(); a && !a->IsDead() && a->IsInCombat() && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f)
 						actors.push_back(a.get());
 			int added = 0;
+			std::unordered_set<const void*> seen;   // meshes in this fight, each counted once
+			std::size_t fightVerts = 0;
 			for (auto* a : actors) {
 				if (added >= 12) break;
 				RE::BSVisit::TraverseScenegraphGeometries(a->Get3D(false), [&](RE::BSGeometry* g) {
@@ -2324,7 +2355,14 @@ namespace RB::Bodies
 					auto* si = t->GetGeometryRuntimeData().skinInstance.get();
 					if (!si || !si->skinData || !si->bones || !si->skinPartition) return RE::BSVisit::BSVisitControl::kContinue;
 					auto* sp = si->skinPartition.get();
-					if (g_reads.contains(sp) || sp->vertexCount > kMaxReadVerts / 4 || sp->vertexCount < 3) return RE::BSVisit::BSVisitControl::kContinue;
+					if (sp->vertexCount > kMaxPieceVerts || sp->vertexCount < 3 || !seen.insert(sp).second) return RE::BSVisit::BSVisitControl::kContinue;
+					// a fight with more than the cache holds: the rest is read when hit, not read ahead over and over
+					if (fightVerts + sp->vertexCount > kMaxReadVerts) return RE::BSVisit::BSVisitControl::kContinue;
+					fightVerts += sp->vertexCount;
+					if (auto kept = g_reads.find(sp); kept != g_reads.end()) {
+						kept->second.used = g_time;   // (still in the fight: older ones go first)
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
 					if (std::any_of(g_readJobs.begin(), g_readJobs.end(), [&](auto& j) { return j->part.get() == sp; }))
 						return RE::BSVisit::BSVisitControl::kContinue;
 					auto j = std::make_unique<ReadJob>();
@@ -2332,6 +2370,8 @@ namespace RB::Bodies
 					j->body->geom = RE::NiPointer<RE::BSTriShape>(t);
 					j->body->kind = KindOf(t->GetUserData());
 					if (!ReadSource(*j->body, j->raw, j->hash)) return RE::BSVisit::BSVisitControl::kContinue;
+					if (auto f = g_failedReads.find(sp); f != g_failedReads.end() && g_time < f->second.next && f->second.raw == j->raw && f->second.hash == j->hash)
+						return RE::BSVisit::BSVisitControl::kContinue;
 					j->geom = RE::NiPointer<RE::BSTriShape>(t);
 					j->part = RE::NiPointer<RE::NiSkinPartition>(sp);
 					j->name = t->name.c_str() ? t->name.c_str() : "";
