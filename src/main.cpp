@@ -21,8 +21,10 @@ namespace RB
     // Real Blood.esp texture sets that must only land on skin (local form IDs)
     constexpr std::uint32_t kSkinOnlyTXST[] = { 0x800, 0x802, 0x804, 0x806, 0x809 };  // bruises, split skin, blood runs
     constexpr std::uint32_t kRunTXST = 0x809;
-    // stains, pool, wall run of each kind of blood: red, insect, Dwarven oil
-    constexpr std::uint32_t kWorldTXST[3][5] = { { 0x80E, 0x80F, 0x810, 0x80A, 0x819 }, { 0x811, 0x812, 0x813, 0x814, 0x81A }, { 0x815, 0x816, 0x817, 0x818, 0x81B } };
+    // stains, pool, wall run of each kind of blood: red, insect, Dwarven oil, draugr's rotten blood
+    // (the rotten ones are added to Real Blood.esp by tools/blood_rotten.py; without them draugr use the oil sets)
+    constexpr std::uint32_t kWorldTXST[4][5] = { { 0x80E, 0x80F, 0x810, 0x80A, 0x819 }, { 0x811, 0x812, 0x813, 0x814, 0x81A }, { 0x815, 0x816, 0x817, 0x818, 0x81B },
+        { 0x81C, 0x81D, 0x81E, 0x81F, 0x820 } };
     constexpr std::uint32_t kCutTXST = 0x80B;
     constexpr auto          kPlugin = "Real Blood.esp"sv;
 
@@ -152,12 +154,17 @@ namespace RB
         if (!dh) return;
         if (auto* cut = dh->LookupForm<RE::BGSTextureSet>(kCutTXST, kPlugin)) Bodies::SetCutTextureSet(cut);
         else SKSE::log::warn("cut texture set not found");
-        for (int k = 0; k < 3; ++k) {
+        const RE::BGSTextureSet* prev[5]{};
+        for (int k = 0; k < 4; ++k) {
             const RE::BGSTextureSet* ts[5]{};
+            bool fellBack = false;
             for (int i = 0; i < 5; ++i) {
                 ts[i] = dh->LookupForm<RE::BGSTextureSet>(kWorldTXST[k][i], kPlugin);
-                if (!ts[i]) SKSE::log::warn("world blood texture set {:03X} not found - is Real Blood.esp up to date?", kWorldTXST[k][i]);
+                if (!ts[i] && k == 3) { ts[i] = prev[i]; fellBack = true; }
+                else if (!ts[i]) SKSE::log::warn("world blood texture set {:03X} not found - is Real Blood.esp up to date?", kWorldTXST[k][i]);
+                prev[i] = ts[i];
             }
+            if (fellBack) SKSE::log::info("draugr floor and wall blood: rotten texture sets not in Real Blood.esp yet (tools/blood_rotten.py) - using the oil ones");
             const RE::BGSTextureSet* const stains[3] = { ts[0], ts[1], ts[2] };
             Bodies::SetWorldTextureSets(k, stains, ts[3], ts[4]);
         }
