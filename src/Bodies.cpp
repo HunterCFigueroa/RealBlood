@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <xmmintrin.h>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -106,6 +107,8 @@ namespace RB::Bodies
 			float         wallRunLength = 2.5f;   // and longer: blood soaks into the wall this many times slower
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
+			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
+			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
 		} s;
 
 		void LoadSettings()
@@ -185,6 +188,12 @@ namespace RB::Bodies
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
+					else if (k == "bRottenBlood") s.rottenBlood = std::stoi(v) != 0;
+					else if (k == "sRottenRaces") {
+						std::string w;
+						for (char c : v) if (!isspace((unsigned char)c)) w += char(std::tolower((unsigned char)c));
+						s.rottenRaces = w;
+					}
 					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
 					else if (k == "bReadAhead") s.readAhead = std::stoi(v) != 0;
 				} catch (...) {}
@@ -194,7 +203,8 @@ namespace RB::Bodies
 		}
 
 		// ---- kinds of blood: everything a creature leaks has its colour (the same three Sanguine Symphony has)
-		enum BloodKind : int { kRed = 0, kInsect = 1, kOil = 2, kKinds = 3 };
+		// (rotten: draugr. Dark brown, nearly black and dull, like old dried blood: they have been dead for ages)
+		enum BloodKind : int { kRed = 0, kInsect = 1, kOil = 2, kRotten = 3, kKinds = 4 };
 		struct BloodLook
 		{
 			std::uint8_t r, g, b;          // runs and splats on bodies
@@ -207,7 +217,11 @@ namespace RB::Bodies
 			{ 31, 1, 1, { 40.f, 4.f, 4.f }, { 26.f, 2.f, 2.f }, { 0.f, 0.f, 0.f }, { 40, 4, 5 }, "RealBlood\\drop.nif" },
 			{ 25, 36, 5, { 32.f, 46.f, 7.f }, { 19.f, 28.f, 4.f }, { 0.17f, 0.25f, 0.03f }, { 30, 44, 6 }, "RealBlood\\drop1.nif" },
 			{ 13, 11, 17, { 19.f, 16.f, 25.f }, { 10.f, 8.f, 13.f }, { 0.06f, 0.05f, 0.08f }, { 16, 13, 22 }, "RealBlood\\drop2.nif" },
+			{ 17, 12, 6, { 25.f, 18.f, 9.f }, { 15.f, 10.f, 5.f }, { 0.10f, 0.07f, 0.035f }, { 26, 18, 9 }, "RealBlood\\drop3.nif" },
 		};
+		// drop3.nif comes with the rotten art (tools/blood_rotten.py); until it is there, rotten drops use the oil drop's file
+		bool g_haveRottenDrop = false;
+		const char* DropModel(int a_kind) { return a_kind == kRotten && !g_haveRottenDrop ? kLook[kOil].model : kLook[a_kind].model; }
 		bool HasText(const char* a_text, std::string_view a_lower)
 		{
 			if (!a_text) return false;
@@ -215,15 +229,37 @@ namespace RB::Bodies
 			for (auto& c : t) c = char(std::tolower(static_cast<unsigned char>(c)));
 			return t.find(a_lower) != std::string::npos;
 		}
+		// draugr: the game gives them red blood, which looks wrong on a corpse dead for centuries. Told apart by the
+		// race's editor ID or name (DraugrRace, DraugrMagicRace, DragonPriestRace, modded draugr races), answer kept
+		bool IsRottenRace(const RE::TESRace* a_race, const RE::BGSMaterialType* a_mat)
+		{
+			static std::unordered_map<const RE::TESRace*, bool> known;
+			static std::mutex                                   knownLock;
+			std::scoped_lock                                    l(knownLock);
+			if (auto it = known.find(a_race); it != known.end()) return it->second;
+			bool rotten = a_mat && HasText(a_mat->materialName.c_str(), "draugr");
+			std::size_t i = 0;
+			while (!rotten && i < s.rottenRaces.size()) {
+				auto j = s.rottenRaces.find(',', i);
+				if (j == std::string::npos) j = s.rottenRaces.size();
+				const std::string w = s.rottenRaces.substr(i, j - i);
+				i = j + 1;
+				if (w.empty()) continue;
+				rotten = HasText(a_race->GetFormEditorID(), w) || HasText(a_race->GetFullName(), w);
+			}
+			if (known.size() < 512) known[a_race] = rotten;
+			if (rotten) spdlog::info("blood: race '{}' ({:08X}) bleeds rotten blood", a_race->GetFormEditorID() ? a_race->GetFormEditorID() : "", a_race->GetFormID());
+			return rotten;
+		}
 		// from the race's blood material, which is what the game itself goes by
 		int KindOf(RE::TESObjectREFR* a_ref)
 		{
 			auto* a = a_ref && s.monsterBlood ? a_ref->As<RE::Actor>() : nullptr;
 			auto* race = a ? a->GetRace() : nullptr;
 			auto* m = race ? race->bloodImpactMaterial : nullptr;
-			if (!m) return kRed;
-			if (HasText(m->materialName.c_str(), "insect")) return kInsect;
-			if (HasText(m->materialName.c_str(), "skinmetal")) return kOil;
+			if (m && HasText(m->materialName.c_str(), "insect")) return kInsect;
+			if (m && HasText(m->materialName.c_str(), "skinmetal")) return kOil;
+			if (s.rottenBlood && race && IsRottenRace(race, m)) return kRotten;
 			return kRed;
 		}
 
@@ -922,6 +958,7 @@ namespace RB::Bodies
 			// (with the red layer on, streak decals are only a stand-in while a piece has no layer: a few, not 140)
 			if (b.decals >= (s.redSheet ? std::min<std::uint32_t>(s.maxDecalsPerBody, 24) : s.maxDecalsPerBody) || !g_runTS)
 				return;
+			if (b.kind == kRotten) return;   // the streak art is red: a rotten body waits for its own layer
 			const V3 along = norm(p1 - p0);
 			const float L = len(p1 - p0);
 			if (L < 0.2f)
@@ -2728,7 +2765,7 @@ namespace RB::Bodies
 						it = b.beads.fx.end();
 					}
 					if (it == b.beads.fx.end()) {
-						RE::NiPointer<RE::BSTempEffectParticle> fx(SpawnFx(cell, 20.f, kLook[b.kind].model, m, N3(at), scale));
+						RE::NiPointer<RE::BSTempEffectParticle> fx(SpawnFx(cell, 20.f, DropModel(b.kind), m, N3(at), scale));
 						if (!fx) continue;
 						it = b.beads.fx.emplace(key, fx).first;
 						++g_beadCount;
@@ -3090,7 +3127,7 @@ namespace RB::Bodies
 				m.entry[2][0] = x.z; m.entry[2][1] = f.z; m.entry[2][2] = z.z;
 				const float scale = std::clamp(d.r * 2.0f, 0.6f, 1.4f) * s.dropScale;
 				if (!d.fx && shown < 64) {
-					d.fx.reset(SpawnFx(cell2, 6.f, kLook[d.kind].model, m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale));
+					d.fx.reset(SpawnFx(cell2, 6.f, DropModel(d.kind), m, RE::NiPoint3{ d.p.x, d.p.y, d.p.z }, scale));
 				}
 				if (d.fx) {
 					++shown;
@@ -3663,6 +3700,7 @@ namespace RB::Bodies
 			const char* t = ts->textures[0].textureName.c_str();
 			if (HasText(t, "insect") || HasText(t, "chaurus") || HasText(t, "green")) return kInsect;
 			if (HasText(t, "\\oil") || HasText(t, "dwarven") || HasText(t, "dwemer")) return kOil;
+			if (HasText(t, "rotten") || HasText(t, "draugr")) return kRotten;
 			return kRed;
 		}
 		const RE::BGSTextureSet* PickStain(int kind)
@@ -4102,6 +4140,31 @@ namespace RB::Bodies
 			g_landings.clear();
 		}
 
+		float SinceHit(std::uint32_t a_id);
+		// The game's own floor and wall blood says nothing of whose it is, and the game gives draugr red. So a red
+		// stain takes the kind of the bleeder nearest to it: the actor hit most lately within 3 s and 250 units,
+		// else the nearest within 150 units.
+		int KindNear(const V3& a_at, int a_kind)
+		{
+			if (a_kind != kRed || !s.rottenBlood || !s.monsterBlood) return a_kind;
+			RE::Actor* hit = nullptr;
+			RE::Actor* closest = nullptr;
+			float      hitAge = 3.f, nearD = 150.f;
+			auto look = [&](RE::Actor* a) {
+				if (!a || !a->Get3D(false)) return;
+				const float d = len(P3(a->GetPosition()) - a_at);
+				if (d < 250.f)
+					if (const float t = SinceHit(a->GetFormID()); t < hitAge) { hitAge = t; hit = a; }
+				if (d < nearD) { nearD = d; closest = a; }
+			};
+			look(RE::PlayerCharacter::GetSingleton());
+			if (auto* pl = RE::ProcessLists::GetSingleton())
+				for (auto& h : pl->highActorHandles)
+					if (auto a = h.get()) look(a.get());
+			auto* who = hit ? hit : closest;
+			return who && KindOf(who) == kRotten ? kRotten : a_kind;
+		}
+
 		struct AddSimpleHook
 		{
 			static std::int32_t thunk(RE::BGSDecalManager* a_mgr, DecalData* a_data, bool a_flag)
@@ -4120,7 +4183,7 @@ namespace RB::Bodies
 					// and kind, and is drawn with our texture
 					if (s.replaceWorldBlood) {
 						auto* was = a_data->at<const RE::BGSTextureSet*>(kTexSet);
-						const int kind = KindOfSet(was);
+						const int kind = restored ? KindOfSet(was) : KindNear(a_data->at<V3>(kOrigin), KindOfSet(was));
 						if (auto* ours = PickStain(kind)) {
 							if (++n <= 8) spdlog::info("world: '{}' drawn as our own blood, kind {}{}", was->textures[0].textureName.c_str() ? was->textures[0].textureName.c_str() : "", kind, restored ? " (from the save)" : "");
 							DressWorld(*a_data, ours);
@@ -4171,6 +4234,7 @@ namespace RB::Bodies
 							L.obj = RE::NiPointer<RE::NiAVObject>(a_data->at<RE::NiAVObject*>(kAvObj));
 							L.d.at<void*>(kAvObj) = nullptr;
 							L.kind = KindOfSet(a_data->at<const RE::BGSTextureSet*>(kTexSet));
+							if (IsEngineBlood(a_data->at<const RE::BGSTextureSet*>(kTexSet))) L.kind = KindNear(a_data->at<V3>(kOrigin), L.kind);
 							g_landings.push_back(std::move(L));
 						}
 					} catch (...) {}
@@ -5273,6 +5337,12 @@ namespace RB::Bodies
 		};
 		std::unordered_map<RE::BSTriShape*, PartWatch> g_partWatch;
 		std::unordered_map<std::uint32_t, float>       g_lastHitAt;   // any hit, by victim
+		float SinceHit(std::uint32_t a_id)
+		{
+			std::scoped_lock l(g_lock);
+			auto it = g_lastHitAt.find(a_id);
+			return it == g_lastHitAt.end() ? 1e9f : g_time - it->second;
+		}
 		// head parts that switch on and off for reasons other than gore (hair, long hair, circlet, ears)
 		bool GoreSlot(std::uint16_t slot)
 		{
@@ -5784,7 +5854,7 @@ namespace RB::Bodies
 					auto& fx = r.fx[i];
 					if (fx && fx->age > fx->lifetime - 1.f) KillFx(fx);
 					if (!fx) {
-						fx.reset(SpawnFx(cell, 30.f, kLook[ringKind].model, m, N3(at), scale));
+						fx.reset(SpawnFx(cell, 30.f, DropModel(ringKind), m, N3(at), scale));
 						if (!fx) continue;
 					}
 					auto* obj = LiveFxObject(fx.get());
@@ -6678,6 +6748,12 @@ namespace RB::Bodies
 	void Install(const std::unordered_set<const RE::BGSTextureSet*>* a_ours)
 	{
 		LoadSettings();
+		{
+			std::error_code ec;
+			g_haveRottenDrop = std::filesystem::exists("Data/meshes/RealBlood/drop3.nif", ec);
+			spdlog::info("blood: draugr bleed {}{}", s.rottenBlood && s.monsterBlood ? "rotten blood" : "red (bRottenBlood=0)",
+				s.rottenBlood && !g_haveRottenDrop ? " (drop3.nif not found: their drops use the oil drop's model)" : "");
+		}
 		LoadBruiseArt();   // (read here, at load: in the first frame of play it was a 10 ms hitch)
 		Gore::Configure(s.voxelGore, s.voxelCm, s.voxelBodies);
 		if (s.dumpGore)

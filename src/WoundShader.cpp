@@ -197,7 +197,8 @@ PSOut main(PSIn i)
 	c = lerp(c, float3(0.030, 0.002, 0.004), smoothstep(0.30, 1.10, du));
 	// torn, not sawn: slow uneven darkening along the cut and a little with depth
 	c *= 0.88 + 0.12 * sin(s * 4.1 + 1.7 * sin(s * 1.3 + du * 2.0) + du * 5.0);
-	if (kind > 1.5) c = c.r * float3(0.42, 0.36, 0.55);
+	if (kind > 2.5) c = c.r * float3(0.55, 0.40, 0.20);
+	else if (kind > 1.5) c = c.r * float3(0.42, 0.36, 0.55);
 	else if (kind > 0.5) c = c.r * float3(0.72, 1.05, 0.13);
 	float light = 0.8;
 #ifdef HAS_POS
@@ -292,10 +293,11 @@ PSOut main(PSIn i)
 	float3 bottom = float3(0.17, 0.009, 0.028);
 	wc = lerp(wc, deep, smoothstep(1.0, 2.2, du));
 	wc = lerp(wc, bottom, smoothstep(2.5, 5.0, du));
-	// other blood: insects green, Dwarven machines black oil (the layer's own colour says which)
+	// other blood: insects green, Dwarven machines black oil, draugr dark rotten brown (the layer's own colour says which)
 	float3 tint = tWound.SampleLevel(sWound, uv, 0).rgb;
 	if (tint.g > tint.r * 1.15) wc = wc.r * float3(0.72, 1.05, 0.13);
 	else if (tint.b > tint.r * 1.15) wc = wc.r * float3(0.42, 0.36, 0.55);
+	else if (tint.g > tint.r * 0.45) wc = wc.r * float3(0.55, 0.40, 0.20);
 	// a fine wet streaking down the walls so they don't read as one smooth colour
 	// (smooth with depth only: per-texel speckle broke the thin slit up into dots)
 	wc *= 0.9 + 0.1 * sin(du * 23.0);
