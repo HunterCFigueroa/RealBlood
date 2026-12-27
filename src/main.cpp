@@ -190,8 +190,14 @@ namespace RB
     }
 }
 
+// for other plugins (src/RealBloodAPI.h)
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_ApiVersion() { return REL::Module::IsAE() ? RealBloodAPI::kVersion : 0; }
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_GetWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max) { return RB::Bodies::TakenWounds(a_actor, a_out, a_max); }
+extern "C" __declspec(dllexport) void          RealBlood_SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count) { RB::Bodies::SetScars(a_actor, a_scars, a_count); }
+extern "C" __declspec(dllexport) void          RealBlood_ClearScars() { RB::Bodies::ClearScars(); }
+
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 37, 0 },
+    .Version = REL::Version{ 0, 9, 38, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -201,7 +207,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.37 loading");
+    SKSE::log::info("Real Blood 0.9.38 loading");
     // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
     // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
     if (!REL::Module::IsAE()) {

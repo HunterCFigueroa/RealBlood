@@ -2,6 +2,7 @@
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
 #include <unordered_set>
+#include "RealBloodAPI.h"
 
 namespace RB::Bodies
 {
@@ -14,5 +15,9 @@ namespace RB::Bodies
 	void SetWorldTextureSets(int a_kind, const RE::BGSTextureSet* const (&a_stains)[3], const RE::BGSTextureSet* a_pool, const RE::BGSTextureSet* a_wall);
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts);
 	void InstallHitSources();   // after all plugins loaded: Precision blade contacts + hit events
+	// healed scars (RealBloodAPI.h)
+	std::uint32_t TakenWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max);
+	void          SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count);
+	void          ClearScars();
 	void Update(float a_dt);
 }
