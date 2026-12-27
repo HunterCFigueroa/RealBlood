@@ -109,6 +109,22 @@ namespace RB::Bodies
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
 			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
+			// permanent scars (BodyScars.inl): healed wounds on the player and companions, kept in the save
+			bool          scars = true;
+			bool          scarsPlayer = true;
+			bool          scarsCompanions = true;
+			float         scarHealHours = 6.f;     // game hours before a wound has healed (into a scar, or clean)
+			float         scarChanceCut = 0.6f;    // chance a cut leaves a scar (a heavy cut: +0.4)
+			float         scarChanceHole = 0.5f;   // ... an arrow or a stab
+			float         scarChanceBlunt = 0.15f; // ... skin split by a blunt hit
+			float         scarSpacing = 1.0f;      // game units of clear skin kept between two scars
+			float         scarNudge = 4.0f;        // farthest a new scar is moved to keep clear of older ones (no room: no scar)
+			std::uint32_t maxScars = 48;           // scars kept on one person
+			float         scarWidth = 1.0f;        // width of the scars
+			float         scarOpacity = 0.8f;      // how much of the skin under a scar the scar covers
+			float         scarR = 0.86f, scarG = 0.68f, scarB = 0.64f;   // scar colour (pale, a little pink)
+			bool          scarStitches = true;     // some heavy cuts heal with stitch marks across them
+			float         scarReach = 5.0f;        // a scar shows on skin this close to where the wound was (the wound may have been on armour)
 		} s;
 
 		void LoadSettings()
@@ -194,6 +210,23 @@ namespace RB::Bodies
 						for (char c : v) if (!isspace((unsigned char)c)) w += char(std::tolower((unsigned char)c));
 						s.rottenRaces = w;
 					}
+					else if (k == "bScars") s.scars = std::stoi(v) != 0;
+					else if (k == "bScarsOnPlayer") s.scarsPlayer = std::stoi(v) != 0;
+					else if (k == "bScarsOnCompanions") s.scarsCompanions = std::stoi(v) != 0;
+					else if (k == "fScarHealHours") s.scarHealHours = std::clamp(std::stof(v), 0.f, 24.f * 30.f);
+					else if (k == "fScarChanceCut") s.scarChanceCut = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarChanceArrow") s.scarChanceHole = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarChanceBlunt") s.scarChanceBlunt = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarSpacing") s.scarSpacing = std::clamp(std::stof(v), 0.f, 10.f);
+					else if (k == "fScarNudge") s.scarNudge = std::clamp(std::stof(v), 0.f, 20.f);
+					else if (k == "uMaxScars") s.maxScars = std::min<std::uint32_t>(std::stoul(v), 200);
+					else if (k == "fScarWidth") s.scarWidth = std::clamp(std::stof(v), 0.2f, 4.f);
+					else if (k == "fScarOpacity") s.scarOpacity = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarRed") s.scarR = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarGreen") s.scarG = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarBlue") s.scarB = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "bScarStitches") s.scarStitches = std::stoi(v) != 0;
+					else if (k == "fScarReach") s.scarReach = std::clamp(std::stof(v), 0.5f, 20.f);
 					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
 					else if (k == "bReadAhead") s.readAhead = std::stoi(v) != 0;
 				} catch (...) {}
@@ -332,6 +365,18 @@ namespace RB::Bodies
 			RunPoint last{};
 		};
 
+		// a scar waiting for a piece's blood layer to be painted into (BodyScars.inl)
+		struct ScarPaint
+		{
+			std::uint32_t         id = 0;
+			std::uint8_t          type = 0;   // ScarType
+			bool                  heavy = false;
+			std::uint32_t         seed = 1;
+			float                 w = 0.3f;   // half width, game units
+			std::vector<RunPoint> pts;        // its line on the piece (one point: a round or short scar)
+			std::vector<float>    u;          // where along the scar each point is (0..1)
+		};
+
 		struct Body
 		{
 			RE::NiPointer<RE::BSTriShape> geom;
@@ -374,6 +419,7 @@ namespace RB::Bodies
 			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
 			struct Crater { std::int32_t tri; V3 bc; float r; };
 			std::vector<Crater>                       pendingCraters;
+			std::vector<ScarPaint>                    pendingScars;   // healed scars waiting for the sheet
 			// wounds with depth (TTWVR-style): redrawn from the camera's angle so their insides show
 			struct DepthFeat { std::int32_t tri; V3 bc; float ax, ay, bx, by, w, D; bool hole; float lvx = 99.f, lvy = 99.f; };
 			std::vector<DepthFeat>                    depth;
@@ -1020,6 +1066,7 @@ namespace RB::Bodies
 			bool                                partLogged = false;
 			bool                                noTrench = false;     // the cut being painted is open for real: no painted depth
 			bool                                woundTried = false;   // the wound layer is laid the first time a wound gets depth
+			std::vector<std::uint32_t>          scars;                // ids of the scars painted into this layer
 			~Sheet()
 			{
 				if (overlay && overlay->parent)
@@ -3338,6 +3385,7 @@ namespace RB::Bodies
 			return len(a + ab * t - p);
 		}
 
+#include "BodyScars.inl"
 #include "BodyCuts.inl"
 
 		bool WoundAt(RE::BSTriShape* tri, const V3& o, const V3& cutAxis, float H, float width, const V3& dir, bool a_cut, float a_maxGap, DecalData* d)
@@ -3465,6 +3513,8 @@ namespace RB::Bodies
 						else b.pending.push_back({ line[0], line[0], 0.62f * std::clamp(width / 18.f, 0.6f, 1.5f), true });
 					}
 					Dbg("  cut walked along the surface: {} points ({} / {} each way)", n, pts[1].size(), pts[0].size());
+					// on the player or a companion it may heal into a scar
+					NoteScar(b, tri, line, pts[1].size(), 0.3f * std::clamp(width / 18.f, 0.6f, 1.5f), kScarCut, heavy, g_woundSerial + 1);
 					// runs leave from points on the cut as it was actually drawn (it curves now)
 					for (auto& r : b.wounds.back().runs) {
 						const auto& lp = line[std::min<std::size_t>(line.size() - 1, std::size_t(b.rng() * float(line.size())))];
@@ -3476,6 +3526,7 @@ namespace RB::Bodies
 				// blunt hits and arrows: a small split
 				const RunPoint c{ bt, bb, 1.f, 0.f };
 				b.pending.push_back({ c, c, 0.9f * std::clamp(width / 16.f, 0.6f, 1.4f), true });
+				NoteScar(b, tri, std::vector<RunPoint>{ c }, 0, 0.35f * std::clamp(width / 16.f, 0.6f, 1.4f), kScarSplit, heavy, g_woundSerial + 1);
 			}
 			b.emits.emplace_back(b.wounds.back().runs.size());
 			b.woundTime.push_back(b.clock);
@@ -5210,7 +5261,9 @@ namespace RB::Bodies
 						auto it = g_bodies.find(lw->second.geom);
 						if (it != g_bodies.end()) {
 							Rng rr; rr.s = std::uint32_t(g_frame * 2246822519u) | 1u;
-							PaintCrater(*it->second, lw->second.tri, lw->second.bc, 0.9f + rr() * 0.4f);
+							const float holeR = 0.9f + rr() * 0.4f;
+							PaintCrater(*it->second, lw->second.tri, lw->second.bc, holeR);
+							ScarHole(victim->GetFormID(), lw->second.serial, holeR);   // (heals into a round scar)
 							Dbg("arrow hole on '{}'", lw->second.geom->name.c_str());
 							// the game sticks the arrow model in at a rough spot: move it to the hole
 							if (s.moveStuckArrows && lh.arrow && len(lh.vel) > 10.f && g_arrowFixes.size() < 32)
@@ -6841,6 +6894,17 @@ namespace RB::Bodies
 	}
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts) { g_cutTS = a_ts; }
 
+	void InstallScars()
+	{
+		auto* ser = SKSE::GetSerializationInterface();
+		if (!ser) { spdlog::warn("scars: no SKSE co-save - scars are not kept"); return; }
+		ser->SetUniqueID('RBLD');
+		ser->SetSaveCallback(SaveScars);
+		ser->SetLoadCallback(LoadScars);
+		ser->SetRevertCallback(RevertScars);
+		spdlog::info("scars: kept in the SKSE co-save");
+	}
+
 
 	namespace
 	{
@@ -7015,6 +7079,8 @@ namespace RB::Bodies
 		WatchDead();
 		ProcessStumpPools();
 		g_prof.Mark("dismember");
+		StepScars();
+		g_prof.Mark("scars");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;
 		{
 			// queued splats, a little each frame for all bodies; each frame a different body goes first, so a
@@ -7057,7 +7123,8 @@ namespace RB::Bodies
 			Body* q = nullptr;
 			for (auto& [k, bp] : g_bodies) {
 				Body& b = *bp;
-				if (b.idle < 3.f || !b.pendingSplats.empty() || !b.pending.empty() || !b.pendingCuts.empty() || !b.pendingCraters.empty()) continue;
+				if (b.idle < 3.f || !b.pendingSplats.empty() || !b.pending.empty() || !b.pendingCuts.empty() || !b.pendingCraters.empty() ||
+				    !b.pendingScars.empty()) continue;
 				if (b.sheet && (b.sheet->dyn || b.sheet->wx1 >= b.sheet->wx0 || b.sheet->dx1 >= b.sheet->dx0)) continue;
 				if (!q || b.idle > q->idle) q = &b;
 			}
@@ -7096,6 +7163,11 @@ namespace RB::Bodies
 				auto pc = std::move(b.pendingCraters);
 				b.pendingCraters.clear();
 				for (auto& c : pc) PaintCrater(b, c.tri, c.bc, c.r);
+			}
+			if (b.sheet && !b.pendingScars.empty()) {
+				auto ps = std::move(b.pendingScars);
+				b.pendingScars.clear();
+				for (auto& sp : ps) PaintScar(b, sp);
 			}
 			if (b.sheet && !b.pendingCuts.empty()) {
 				// (each cut whole, in one pass, so its gash stays continuous; the rest wait once the frame is spent)
@@ -7159,8 +7231,9 @@ namespace RB::Bodies
 			b.idle = live ? 0.f : b.idle + a_dt;
 			// quiet for 20 s with nothing waiting: the layer is kept on the piece, the simulation is dropped
 			const bool freeze = attached && b.sheet && !b.sheet->dyn && b.idle > 20.f && b.pendingSplats.empty() && b.pending.empty() &&
-			                    b.pendingCuts.empty() && b.pendingCraters.empty() && b.sheet->wx1 < b.sheet->wx0 && b.sheet->dx1 < b.sheet->dx0;
-			if (!attached || (b.idle > 60.f && !b.sheet) || freeze) {
+			                    b.pendingCuts.empty() && b.pendingCraters.empty() && b.pendingScars.empty() && b.sheet->wx1 < b.sheet->wx0 &&
+			                    b.sheet->dx1 < b.sheet->dx0;
+			if (!attached || (b.idle > 60.f && !b.sheet && b.pendingScars.empty()) || freeze) {
 				Dbg("body '{}' done: {} wounds, {} streak decals{}", b.geom ? b.geom->name.c_str() : "?", b.wounds.size(), b.decals,
 					freeze ? " - its blood layer stays" : "");
 				if (freeze) g_frozen[b.geom.get()] = Frozen{ b.geom, std::move(b.sheet), g_time };

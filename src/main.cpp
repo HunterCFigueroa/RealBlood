@@ -208,7 +208,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.34 loading");
+    SKSE::log::info("Real Blood 0.9.34 + draugr blood + permanent scars (cloud build) loading");
     // Real Blood is made on Skyrim 1.6 (Anniversary Edition). On 1.5.97 it runs without the parts hooked at addresses
     // known only for 1.6: the wound shader (wounds are flat dark), cut drawing, and the game's decal calls (no world
     // blood, no game hit decals turned into runs). Untested on 1.5.97.
@@ -218,6 +218,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
         SKSE::log::warn("Skyrim {}: running without the wound shader, cut drawing and world blood (1.6 only for now)",
             REL::Module::get().version().string());
     RB::InstallHooks();
+    RB::Bodies::InstallScars();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }
     });

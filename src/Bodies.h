@@ -13,6 +13,7 @@ namespace RB::Bodies
 	// a_kind: 0 red, 1 insect, 2 Dwarven oil, 3 draugr's rotten blood
 	void SetWorldTextureSets(int a_kind, const RE::BGSTextureSet* const (&a_stains)[3], const RE::BGSTextureSet* a_pool, const RE::BGSTextureSet* a_wall);
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts);
+	void InstallScars();        // at plugin load: scars in the SKSE co-save
 	void InstallHitSources();   // after all plugins loaded: Precision blade contacts + hit events
 	void Update(float a_dt);
 }
