@@ -65,11 +65,11 @@ namespace RB::Bodies
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
 			float         voxelCm = 0.5f;          // voxel size, cm
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
-			bool          drawCuts = true;         // sword cuts open the skin for real (CutDraw.h); off: painted only
+			bool          drawCuts = false;        // abandoned, off since 0.9.37: opened skin (CutDraw.h). Cuts are painted
 			float         cutWidth = 0.32f;        // how far a cut gapes (1 = as wide as the painted slash)
 			float         cutDepth = 2.0f;         // how deep it goes in the middle, game units
-			bool          armourDents = true;      // heavy armour dents, and is cut through the likelier the lower the victim's health
-			float         dentDepth = 0.7f;        // game units
+			bool          armourDents = false;     // abandoned, off since 0.9.37 (needs drawCuts): heavy armour dents, and is cut through the likelier the lower the victim's health
+			float         dentDepth = 0.45f;       // game units
 			float         dropScale = 1.0f;       // size of the drawn drops
 			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
 			float         dropR = 0.26f, dropG = 0.017f, dropB = 0.013f;
