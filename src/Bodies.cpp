@@ -69,7 +69,7 @@ namespace RB::Bodies
 			float         cutWidth = 0.32f;        // how far a cut gapes (1 = as wide as the painted slash)
 			float         cutDepth = 2.0f;         // how deep it goes in the middle, game units
 			bool          armourDents = true;      // heavy armour dents, and is cut through the likelier the lower the victim's health
-			float         dentDepth = 0.45f;       // game units
+			float         dentDepth = 0.7f;        // game units
 			float         dropScale = 1.0f;       // size of the drawn drops
 			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
 			float         dropR = 0.26f, dropG = 0.017f, dropB = 0.013f;

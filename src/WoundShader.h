@@ -17,6 +17,8 @@ namespace RB::WoundShader
 	// the eye in the GPU's world space (camera world position minus the renderer's position offset)
 	void SetEye(float a_x, float a_y, float a_z);
 	bool Active();
+	// puts the DrawIndexed hook back if d3d11 has dropped it (render thread, before a draw that needs it)
+	void KeepDrawHook();
 	// if device creation could not be watched: hook the live renderer now (shaders made later are still seen)
 	void LateHook(void* a_device, void* a_context);
 }

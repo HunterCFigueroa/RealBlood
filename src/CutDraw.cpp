@@ -1,5 +1,6 @@
 // Real Blood - opened skin in the game's own draws (see CutDraw.h). Copyright (C) 2026 Real Blood contributors. GPL v3.
 #include "CutDraw.h"
+#include "WoundShader.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -80,6 +81,7 @@ namespace RB::CutDraw
 				g_curWalls = false;
 			}
 			g_cur = it->second;
+			WoundShader::KeepDrawHook();
 		}
 
 		template <int Shader>   // 0 the lighting shader, 1 the utility shader (shadows, depth)

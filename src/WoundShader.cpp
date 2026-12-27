@@ -376,10 +376,16 @@ PSOut main(PSIn i)
 			reinterpret_cast<PSGetCB_t>(VT(a_ctx)[77])(a_ctx, 13, 1, &sv.cb);
 			return sv;
 		}
+		// through the context's own table, as it is now: d3d11 swaps the functions in it while the game runs, and the ones
+		// seen when it was made may no longer be the right ones to call
+		void BindPS(void* a_ctx, void* a_ps, void* a_cb)
+		{
+			reinterpret_cast<SetShader_t>(VT(a_ctx)[9])(a_ctx, a_ps, nullptr, 0);
+			reinterpret_cast<SetCB_t>(VT(a_ctx)[16])(a_ctx, 13, 1, &a_cb);
+		}
 		void RestorePS(void* a_ctx, SavedPS& a_sv)
 		{
-			oPSSetShader(a_ctx, a_sv.ps, nullptr, 0);
-			oPSSetCB(a_ctx, 13, 1, &a_sv.cb);
+			BindPS(a_ctx, a_sv.ps, a_sv.cb);
 			using Release_t = std::uint32_t (*)(void*);
 			if (a_sv.ps) reinterpret_cast<Release_t>(VT(a_sv.ps)[2])(a_sv.ps);
 			if (a_sv.cb) reinterpret_cast<Release_t>(VT(a_sv.cb)[2])(a_sv.cb);
@@ -389,24 +395,35 @@ PSOut main(PSIn i)
 		// the inside of a cut that is open for real (CutDraw.h): drawn like the piece itself, with our colours
 		void DrawCutWalls(void* a_ctx, std::uint32_t a_count)
 		{
-			if (!g_curPS || !g_curVS || g_failed) return;
+			if (g_failed) return;
+			// what is bound is asked of the context: the hooks that recorded it may have been swapped out
+			SavedPS sv = SavePS(a_ctx);
+			void* vs = nullptr;
+			std::uint32_t nci = 0;
+			reinterpret_cast<PSGetShader_t>(VT(a_ctx)[76])(a_ctx, &vs, nullptr, &nci);   // VSGetShader
+			using Release_t = std::uint32_t (*)(void*);
 			VSInfo vi;
 			std::uint32_t targets = 1;
 			{
 				std::shared_lock l(g_infoLock);
-				if (auto it = g_vs.find(g_curVS); it != g_vs.end()) vi = it->second;
-				if (auto it = g_psTargets.find(g_curPS); it != g_psTargets.end()) targets = it->second;
+				if (auto it = g_vs.find(vs); it != g_vs.end()) vi = it->second;
+				if (auto it = g_psTargets.find(sv.ps); it != g_psTargets.end()) targets = it->second;
+			}
+			if (vs) reinterpret_cast<Release_t>(VT(vs)[2])(vs);
+			if (!sv.ps) {   // (a depth-only draw has no colours to give)
+				if (sv.cb) reinterpret_cast<Release_t>(VT(sv.cb)[2])(sv.cb);
+				return;
 			}
 			void* ps = vi.uvReg > 0 && (targets & 1u) ? GetOurPS(vi, targets, true) : nullptr;
 			if (!ps) {
 				static int said = 0;
 				if (said < 5) { ++said; spdlog::warn("cuts: no wall shader for this draw (uv v{}, targets {:02X}) - the cut looks empty", vi.uvReg, targets); }
+				reinterpret_cast<Release_t>(VT(sv.ps)[2])(sv.ps);
+				if (sv.cb) reinterpret_cast<Release_t>(VT(sv.cb)[2])(sv.cb);
 				return;
 			}
 			EnsureCB(a_ctx);
-			SavedPS sv = SavePS(a_ctx);
-			oPSSetShader(a_ctx, ps, nullptr, 0);
-			if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
+			BindPS(a_ctx, ps, g_cb ? g_cb : sv.cb);
 			CutDraw::DrawWalls(a_ctx, a_count);
 			RestorePS(a_ctx, sv);
 		}
@@ -473,8 +490,7 @@ PSOut main(PSIn i)
 						++g_nSwapped;
 						EnsureCB(a_ctx);
 						SavedPS sv = SavePS(a_ctx);
-						oPSSetShader(a_ctx, ps, nullptr, 0);
-						if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
+						BindPS(a_ctx, ps, g_cb ? g_cb : sv.cb);
 						CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
 						RestorePS(a_ctx, sv);
 						return;
@@ -539,6 +555,35 @@ PSOut main(PSIn i)
 	{
 		g_maxDepth.store(a_maxDepth);
 		g_enabled.store(a_enabled);
+	}
+
+	// d3d11 keeps the immediate context's function table inside the context and rewrites it while the game runs, which
+	// drops our DrawIndexed: opened cuts and dents were then worked out but never drawn. Asked before each draw of an
+	// opened piece, on the render thread.
+	void KeepDrawHook()
+	{
+		if (!oDrawIndexed || g_failed) return;
+		auto* rd = RE::BSGraphics::Renderer::GetRendererData();
+		void* ctx = rd ? static_cast<void*>(rd->context) : nullptr;
+		if (!ctx) return;
+		void** cv = VT(ctx);
+		if (cv[12] == reinterpret_cast<void*>(&hkDrawIndexed)) return;
+		// only over d3d11's own function: another mod's hook there most likely calls ours, and taking its place would
+		// make the two call each other for ever
+		static const auto d3d = [] {
+			const auto b = reinterpret_cast<std::uintptr_t>(REX::W32::GetModuleHandleA("d3d11.dll"));
+			const auto size = b ? *reinterpret_cast<const std::uint32_t*>(b + *reinterpret_cast<const std::int32_t*>(b + 0x3C) + 0x50) : 0u;   // SizeOfImage
+			return std::pair{ b, b + size };
+		}();
+		if (const auto at = reinterpret_cast<std::uintptr_t>(cv[12]); at < d3d.first || at >= d3d.second) {
+			static bool said = false;
+			if (!said) { said = true; spdlog::info("wound shader: another mod has the draw hook's place - left alone"); }
+			return;
+		}
+		Patch(cv, 12, reinterpret_cast<void*>(&hkDrawIndexed), reinterpret_cast<void**>(&oDrawIndexed));
+		if (cv[8] != reinterpret_cast<void*>(&hkPSSetSRV)) g_woundBound = false;   // (nobody is keeping it up to date)
+		static std::uint32_t n = 0;
+		if (++n == 1 || n == 100 || n % 10000 == 0) spdlog::info("wound shader: the draw hook had been dropped - put back ({} so far)", n);
 	}
 
 	bool Active() { return oDrawIndexed && pCompile && !g_failed; }

@@ -191,7 +191,7 @@ namespace RB
 }
 
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 36, 0 },
+    .Version = REL::Version{ 0, 9, 37, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -201,7 +201,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.36 loading");
+    SKSE::log::info("Real Blood 0.9.37 loading");
     // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
     // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
     if (!REL::Module::IsAE()) {
