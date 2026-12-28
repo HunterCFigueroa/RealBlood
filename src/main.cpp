@@ -7,6 +7,7 @@
 #include <SKSE/SKSE.h>
 #include "Bodies.h"
 #include "WoundShader.h"
+#include <spdlog/async.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
 #include <atomic>
@@ -20,7 +21,8 @@ namespace RB
     // Real Blood.esp texture sets that must only land on skin (local form IDs)
     constexpr std::uint32_t kSkinOnlyTXST[] = { 0x800, 0x802, 0x804, 0x806, 0x809 };  // bruises, split skin, blood runs
     constexpr std::uint32_t kRunTXST = 0x809;
-    constexpr std::uint32_t kPoolTXST = 0x80A;
+    // stains, pool, wall run of each kind of blood: red, insect, Dwarven oil
+    constexpr std::uint32_t kWorldTXST[3][5] = { { 0x80E, 0x80F, 0x810, 0x80A, 0x819 }, { 0x811, 0x812, 0x813, 0x814, 0x81A }, { 0x815, 0x816, 0x817, 0x818, 0x81B } };
     constexpr std::uint32_t kCutTXST = 0x80B;
     constexpr auto          kPlugin = "Real Blood.esp"sv;
 
@@ -148,13 +150,16 @@ namespace RB
     {
         auto* dh = RE::TESDataHandler::GetSingleton();
         if (!dh) return;
-        if (auto* pool = dh->LookupForm<RE::BGSTextureSet>(kPoolTXST, kPlugin)) Bodies::SetPoolTextureSet(pool);
-        else SKSE::log::warn("pool texture set not found");
         if (auto* cut = dh->LookupForm<RE::BGSTextureSet>(kCutTXST, kPlugin)) Bodies::SetCutTextureSet(cut);
         else SKSE::log::warn("cut texture set not found");
-        for (int i = 0; i < 3; ++i) {
-            if (auto* sp = dh->LookupForm<RE::BGSTextureSet>(0x80E + i, kPlugin)) Bodies::SetSplatTextureSet(i, sp);
-            else SKSE::log::warn("stain texture set {:03X} not found", 0x80E + i);
+        for (int k = 0; k < 3; ++k) {
+            const RE::BGSTextureSet* ts[5]{};
+            for (int i = 0; i < 5; ++i) {
+                ts[i] = dh->LookupForm<RE::BGSTextureSet>(kWorldTXST[k][i], kPlugin);
+                if (!ts[i]) SKSE::log::warn("world blood texture set {:03X} not found - is Real Blood.esp up to date?", kWorldTXST[k][i]);
+            }
+            const RE::BGSTextureSet* const stains[3] = { ts[0], ts[1], ts[2] };
+            Bodies::SetWorldTextureSets(k, stains, ts[3], ts[4]);
         }
         for (auto id : kSkinOnlyTXST) {
             if (auto* ts = dh->LookupForm<RE::BGSTextureSet>(id, kPlugin)) {
@@ -173,8 +178,11 @@ namespace RB
         auto dir = SKSE::log::log_directory();
         if (!dir) return;
         auto path = *dir / "RealBlood.log";
-        auto log = std::make_shared<spdlog::logger>("RealBlood",
-            std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true));
+        // written by a thread of its own: a disk that takes its time (one write took 1.4 s) must not hold the game.
+        // The thread is never ended on purpose: joining it while the game unloads the DLL can hang the exit
+        static auto* pool = new std::shared_ptr<spdlog::details::thread_pool>(std::make_shared<spdlog::details::thread_pool>(8192, 1));
+        auto log = std::make_shared<spdlog::async_logger>("Global"s,
+            std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true), *pool, spdlog::async_overflow_policy::overrun_oldest);
         log->set_level(spdlog::level::info);
         log->flush_on(spdlog::level::info);
         spdlog::set_default_logger(std::move(log));
@@ -182,8 +190,14 @@ namespace RB
     }
 }
 
+// for other plugins (src/RealBloodAPI.h)
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_ApiVersion() { return REL::Module::IsAE() ? RealBloodAPI::kVersion : 0; }
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_GetWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max) { return RB::Bodies::TakenWounds(a_actor, a_out, a_max); }
+extern "C" __declspec(dllexport) void          RealBlood_SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count) { RB::Bodies::SetScars(a_actor, a_scars, a_count); }
+extern "C" __declspec(dllexport) void          RealBlood_ClearScars() { RB::Bodies::ClearScars(); }
+
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 27, 0 },
+    .Version = REL::Version{ 0, 9, 38, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -193,8 +207,20 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
+    SKSE::log::info("Real Blood 0.9.38 loading");
+    // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
+    // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
+    if (!REL::Module::IsAE()) {
+        SKSE::log::warn("Real Blood needs Skyrim 1.6 (Anniversary Edition); this game is {} - Real Blood is off",
+            REL::Module::get().version().string());
+        SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+            if (a_msg->type == SKSE::MessagingInterface::kDataLoaded)
+                RE::DebugMessageBox("Real Blood needs Skyrim 1.6 (Anniversary Edition) and the Address Library file for it. "
+                                    "It is turned off on this version of the game.");
+        });
+        return true;
+    }
     RB::WoundShader::InstallEarly();
-    SKSE::log::info("Real Blood 0.9.27 loading");
     RB::InstallHooks();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
         if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) { RB::OnDataLoaded(); RB::Bodies::InstallHitSources(); }

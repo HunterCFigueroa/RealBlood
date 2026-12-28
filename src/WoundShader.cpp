@@ -11,6 +11,7 @@
 //     is done with our pixel shader (built once per vertex-shader layout), and the game's state is put
 //     back right after.
 #include "WoundShader.h"
+#include "CutDraw.h"
 
 #include <RE/Skyrim.h>
 #include <SKSE/SKSE.h>
@@ -138,7 +139,7 @@ namespace RB::WoundShader
 						if (e.name == "TEXCOORD" && e.index == 0) vi.uvReg = int(e.reg);
 						if (e.name == "POSITION" && e.index == 1) vi.posReg = int(e.reg);
 					}
-					if (vi.uvReg > 0 && vi.posReg > 0) {
+					if (vi.uvReg > 0) {   // (the position is missing from some: they can still show a cut's walls)
 						std::unique_lock l(g_infoLock);
 						g_vs[*a_out] = vi;
 					}
@@ -163,7 +164,7 @@ namespace RB::WoundShader
 		}
 
 		// ---------------- our pixel shader ----------------
-		std::string BuildSource(const VSInfo& vi, std::uint32_t targets)
+		std::string BuildSource(const VSInfo& vi, std::uint32_t targets, bool walls)
 		{
 			std::string src;
 			src += "Texture2D<float4> tWound : register(t0);\nSamplerState sWound : register(s0);\n";
@@ -180,6 +181,42 @@ namespace RB::WoundShader
 			for (int t = 0; t < 8; ++t)
 				if (targets & (1u << t)) src += " float4 o" + std::to_string(t) + " : SV_Target" + std::to_string(t) + ";\n";
 			src += "};\n";
+			if (walls) {
+				// the walls of an open cut (CutDraw.h). uv.x = depth under the skin (game units, + 16 per kind of blood),
+				// uv.y = distance along the cut
+				src += vi.posReg > 0 ? "#define HAS_POS 1\n" : "";
+				src += R"(
+PSOut main(PSIn i)
+{
+	PSOut o = (PSOut)0;
+	float kind = floor((i.uv.x + 1.0) / 16.0);
+	float du = max(i.uv.x - kind * 16.0, 0.0);
+	float s = i.uv.y;
+	// raw dark red at the lip, near-black crimson a few millimetres in
+	float3 c = lerp(float3(0.120, 0.010, 0.010), float3(0.070, 0.005, 0.007), smoothstep(0.04, 0.30, du));
+	c = lerp(c, float3(0.030, 0.002, 0.004), smoothstep(0.30, 1.10, du));
+	// torn, not sawn: slow uneven darkening along the cut and a little with depth
+	c *= 0.88 + 0.12 * sin(s * 4.1 + 1.7 * sin(s * 1.3 + du * 2.0) + du * 5.0);
+	if (kind > 1.5) c = c.r * float3(0.42, 0.36, 0.55);
+	else if (kind > 0.5) c = c.r * float3(0.72, 1.05, 0.13);
+	float light = 0.8;
+#ifdef HAS_POS
+	float3 P = i.wp.xyz - gP0.yzw;
+	float3 N = cross(ddx(P), ddy(P));
+	N = dot(N, N) > 1e-16 ? normalize(N) : float3(0, 0, 1);
+	if (dot(N, P) > 0) N = -N;
+	float3 L = DirLightDirection.xyz;
+	if (dot(L, L) > 0.25 && dot(L, L) < 4.0) {
+		float lc = saturate(max(DirLightColor.r, max(DirLightColor.g, DirLightColor.b)));
+		light = 0.6 + 0.5 * saturate(dot(N, normalize(L))) * lc;
+	}
+#endif
+	o.o0 = float4(c * light, 1.0);
+)";
+				if (targets & 4u) src += "	o.o2 = float4(0.5, 0.5, 0.0, 1.0);\n";   // (the normal target: facing the eye, not wet)
+				src += "	return o;\n}\n";
+				return src;
+			}
 			src += R"(
 PSOut main(PSIn i)
 {
@@ -245,16 +282,20 @@ PSOut main(PSIn i)
 	float du = f * D;                                   // game units below the surface where the eye meets the wall
 	// (TTWVR-style: distinct bands, so as the head moves the eye sees a different band and reads depth)
 	// (dark like the painted slash around it: the lip is near-black crimson, the pale layer only a hint)
-	float3 edge = float3(0.10, 0.008, 0.007);
+	float3 edge = float3(0.115, 0.009, 0.008);
 	float3 fat = float3(0.22, 0.07, 0.04);
-	float3 muscle = float3(0.24, 0.02, 0.018);
+	float3 muscle = float3(0.27, 0.022, 0.02);
 	float3 wc = lerp(edge, fat, smoothstep(0.12, 0.25, du));
 	wc = lerp(wc, muscle, smoothstep(0.42, 0.6, du));
 	// deeper in: a darker wine red, then a deep crimson at the bottom (red, not black, so it stays visible)
-	float3 deep = float3(0.26, 0.022, 0.04);
-	float3 bottom = float3(0.15, 0.008, 0.025);
+	float3 deep = float3(0.29, 0.024, 0.044);
+	float3 bottom = float3(0.17, 0.009, 0.028);
 	wc = lerp(wc, deep, smoothstep(1.0, 2.2, du));
 	wc = lerp(wc, bottom, smoothstep(2.5, 5.0, du));
+	// other blood: insects green, Dwarven machines black oil (the layer's own colour says which)
+	float3 tint = tWound.SampleLevel(sWound, uv, 0).rgb;
+	if (tint.g > tint.r * 1.15) wc = wc.r * float3(0.72, 1.05, 0.13);
+	else if (tint.b > tint.r * 1.15) wc = wc.r * float3(0.42, 0.36, 0.55);
 	// a fine wet streaking down the walls so they don't read as one smooth colour
 	// (smooth with depth only: per-texel speckle broke the thin slit up into dots)
 	wc *= 0.9 + 0.1 * sin(du * 23.0);
@@ -268,14 +309,14 @@ PSOut main(PSIn i)
 			return src;
 		}
 
-		void* GetOurPS(const VSInfo& vi, std::uint32_t targets)
+		void* GetOurPS(const VSInfo& vi, std::uint32_t targets, bool walls = false)
 		{
 			if (!(targets & 1u)) targets |= 1u;
-			const std::uint64_t key = (std::uint64_t(vi.uvReg) << 40) | (std::uint64_t(vi.posReg) << 32) | targets;
+			const std::uint64_t key = (std::uint64_t(walls) << 63) | (std::uint64_t(vi.uvReg) << 40) | (std::uint64_t(vi.posReg & 0xFF) << 32) | targets;
 			if (auto it = g_ourPS.find(key); it != g_ourPS.end()) return it->second;
 			void* ps = nullptr;
 			if (pCompile && g_device) {
-				const std::string src = BuildSource(vi, targets);
+				const std::string src = BuildSource(vi, targets, walls);
 				void* blob = nullptr;
 				void* err = nullptr;
 				const HR hr = pCompile(src.data(), src.size(), "RealBloodWound", nullptr, nullptr, "main", "ps_5_0", 1u << 15 /*OPTIMIZATION_LEVEL3*/, 0, &blob, &err);
@@ -285,7 +326,7 @@ PSOut main(PSIn i)
 					auto* code = reinterpret_cast<Ptr_t>(VT(blob)[3])(blob);
 					const auto len = reinterpret_cast<Size_t>(VT(blob)[4])(blob);
 					oCreatePS(g_device, code, len, nullptr, &ps);
-					spdlog::info("wound shader: built for uv v{} / position v{} / targets {:02X} -> {}", vi.uvReg, vi.posReg, targets, ps ? "ok" : "create failed");
+					spdlog::info("wound shader: built{} for uv v{} / position v{} / targets {:02X} -> {}", walls ? " (cut walls)" : "", vi.uvReg, vi.posReg, targets, ps ? "ok" : "create failed");
 				} else {
 					std::string msg;
 					if (err) {
@@ -318,6 +359,56 @@ PSOut main(PSIn i)
 				reinterpret_cast<UpdateSub_t>(VT(a_ctx)[48])(a_ctx, g_cb, 0, nullptr, v, 0, 0);
 				g_cbDepth = d;
 			}
+		}
+
+		// The game's pixel shader and constant buffer 13, read back from the context itself and held while ours stand in.
+		// Before 0.9.33 the restore used the pointers last seen bound. Binding ours first let D3D drop its hold on the
+		// game's buffer; when that was its last hold the buffer was freed, and the restore then bound freed memory,
+		// which a later draw (any shader's) could read and crash on inside d3d11.dll.
+		struct SavedPS { void* ps = nullptr; void* cb = nullptr; };
+		using PSGetShader_t = void (*)(void*, void**, void**, std::uint32_t*);
+		using PSGetCB_t = void (*)(void*, std::uint32_t, std::uint32_t, void**);
+		SavedPS SavePS(void* a_ctx)
+		{
+			SavedPS sv;
+			std::uint32_t nci = 0;
+			reinterpret_cast<PSGetShader_t>(VT(a_ctx)[74])(a_ctx, &sv.ps, nullptr, &nci);
+			reinterpret_cast<PSGetCB_t>(VT(a_ctx)[77])(a_ctx, 13, 1, &sv.cb);
+			return sv;
+		}
+		void RestorePS(void* a_ctx, SavedPS& a_sv)
+		{
+			oPSSetShader(a_ctx, a_sv.ps, nullptr, 0);
+			oPSSetCB(a_ctx, 13, 1, &a_sv.cb);
+			using Release_t = std::uint32_t (*)(void*);
+			if (a_sv.ps) reinterpret_cast<Release_t>(VT(a_sv.ps)[2])(a_sv.ps);
+			if (a_sv.cb) reinterpret_cast<Release_t>(VT(a_sv.cb)[2])(a_sv.cb);
+			a_sv = {};
+		}
+
+		// the inside of a cut that is open for real (CutDraw.h): drawn like the piece itself, with our colours
+		void DrawCutWalls(void* a_ctx, std::uint32_t a_count)
+		{
+			if (!g_curPS || !g_curVS || g_failed) return;
+			VSInfo vi;
+			std::uint32_t targets = 1;
+			{
+				std::shared_lock l(g_infoLock);
+				if (auto it = g_vs.find(g_curVS); it != g_vs.end()) vi = it->second;
+				if (auto it = g_psTargets.find(g_curPS); it != g_psTargets.end()) targets = it->second;
+			}
+			void* ps = vi.uvReg > 0 && (targets & 1u) ? GetOurPS(vi, targets, true) : nullptr;
+			if (!ps) {
+				static int said = 0;
+				if (said < 5) { ++said; spdlog::warn("cuts: no wall shader for this draw (uv v{}, targets {:02X}) - the cut looks empty", vi.uvReg, targets); }
+				return;
+			}
+			EnsureCB(a_ctx);
+			SavedPS sv = SavePS(a_ctx);
+			oPSSetShader(a_ctx, ps, nullptr, 0);
+			if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
+			CutDraw::DrawWalls(a_ctx, a_count);
+			RestorePS(a_ctx, sv);
 		}
 
 		// ---------------- context hooks ----------------
@@ -357,7 +448,7 @@ PSOut main(PSIn i)
 				std::string sigText;
 				{
 					std::shared_lock l(g_infoLock);
-					if (auto it = g_vs.find(g_curVS); it != g_vs.end()) { vi = it->second; known = true; }
+					if (auto it = g_vs.find(g_curVS); it != g_vs.end()) { vi = it->second; known = vi.posReg > 0; }
 					if (auto it = g_psTargets.find(g_curPS); it != g_psTargets.end()) targets = it->second;
 					if (!g_vsReported.contains(g_curVS))
 						if (auto it = g_vsSig.find(g_curVS); it != g_vsSig.end()) sigText = it->second;
@@ -381,18 +472,17 @@ PSOut main(PSIn i)
 					if (ps) {
 						++g_nSwapped;
 						EnsureCB(a_ctx);
-						void* const game = g_curPS;
-						void* const gameCB = g_curCB13;
+						SavedPS sv = SavePS(a_ctx);
 						oPSSetShader(a_ctx, ps, nullptr, 0);
 						if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
-						oDrawIndexed(a_ctx, a_count, a_start, a_base);
-						oPSSetShader(a_ctx, game, nullptr, 0);
-						oPSSetCB(a_ctx, 13, 1, &gameCB);
+						CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
+						RestorePS(a_ctx, sv);
 						return;
 					}
 				}
 			}
-			oDrawIndexed(a_ctx, a_count, a_start, a_base);
+			CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
+			if (!g_woundBound && CutDraw::WallsDue(a_count, a_start)) DrawCutWalls(a_ctx, a_count);
 		}
 
 		void HookDeviceAndContext(void* a_dev, void* a_ctx)
