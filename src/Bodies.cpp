@@ -107,8 +107,18 @@ namespace RB::Bodies
 			float         wallRunWidth = 2.0f;    // wall runs wider than TTWVR's 3.5-10 mm (those were too thin to see in Skyrim)
 			float         wallRunLength = 2.5f;   // and longer: blood soaks into the wall this many times slower
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
-			bool          scars = true;           // healed scars other plugins ask for (RealBloodAPI.h)
+			bool          scars = true;           // healed scars other plugins ask for (RealBloodAPI.h), and lasting scars
 			float         scarStrength = 1.0f;    // how much they stand out from the skin
+			// lasting scars (LastingScars.inl): healed wounds on the player and companions, kept in the save
+			bool          scarsPlayer = true;
+			bool          scarsCompanions = true;
+			float         scarHealHours = 6.f;     // game hours before a wound has healed (into a scar, or clean)
+			float         scarChanceCut = 0.6f;    // chance a cut leaves a scar (a heavy cut: +0.4)
+			float         scarChanceHole = 0.5f;   // ... an arrow
+			float         scarChanceBlunt = 0.15f; // ... skin split by a blunt hit or a punch
+			float         scarSpacing = 0.5f;      // game units of clear skin kept between two scars (rivals' too)
+			float         scarNudge = 4.0f;        // farthest a new scar is moved to keep clear of older ones (no room: no scar)
+			std::uint32_t maxScars = 48;           // lasting scars kept on one person
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
 			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
@@ -193,6 +203,15 @@ namespace RB::Bodies
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
 					else if (k == "bScars") s.scars = std::stoi(v) != 0;
 					else if (k == "fScarStrength") s.scarStrength = std::clamp(std::stof(v), 0.1f, 1.5f);
+					else if (k == "bScarsOnPlayer") s.scarsPlayer = std::stoi(v) != 0;
+					else if (k == "bScarsOnCompanions") s.scarsCompanions = std::stoi(v) != 0;
+					else if (k == "fScarHealHours") s.scarHealHours = std::clamp(std::stof(v), 0.f, 24.f * 30.f);
+					else if (k == "fScarChanceCut") s.scarChanceCut = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarChanceArrow") s.scarChanceHole = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarChanceBlunt") s.scarChanceBlunt = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fScarSpacing") s.scarSpacing = std::clamp(std::stof(v), 0.f, 10.f);
+					else if (k == "fScarNudge") s.scarNudge = std::clamp(std::stof(v), 0.f, 20.f);
+					else if (k == "uMaxScars") s.maxScars = std::min<std::uint32_t>(std::stoul(v), 200);
 					else if (k == "bRottenBlood") s.rottenBlood = std::stoi(v) != 0;
 					else if (k == "sRottenRaces") {
 						std::string w;
@@ -4630,6 +4649,7 @@ namespace RB::Bodies
 		}
 
 #include "Scars.inl"
+#include "LastingScars.inl"
 
 		// a wound across the blade's path: the cut runs along the swing, the blow goes into the body
 		void DumpGore(Body& b, std::int32_t tri, const V3& bc, const V3& pos, const V3& vel, const V3& n, bool heavy, bool blade, const char* why);
@@ -4686,9 +4706,13 @@ namespace RB::Bodies
 			const bool made = WoundAt(piece, q, sweep, H, width, len(vel) > 1e-3f ? norm(vel) : n * -1.f, blade, 4.f, nullptr);
 			if (made && g_woundSerial != before) {
 				const bool hole = std::string_view(why) == "arrow";
-				if (auto it = g_bodies.find(piece); it != g_bodies.end())
-					NoteTaken(victim, *it->second, tri, bc, sweep, hole ? RealBloodAPI::kHole : blade ? RealBloodAPI::kCut : RealBloodAPI::kSplit,
-						hole ? 0.f : blade ? 0.42f * H : 3.f, hole ? 1.5f : blade ? (heavy ? 0.62f : 0.5f) : 0.7f);
+				const int   kind = hole ? RealBloodAPI::kHole : blade ? RealBloodAPI::kCut : RealBloodAPI::kSplit;
+				const float sl = hole ? 0.f : blade ? 0.42f * H : 3.f, sw = hole ? 1.5f : blade ? (heavy ? 0.62f : 0.5f) : 0.7f;
+				if (auto it = g_bodies.find(piece); it != g_bodies.end()) {
+					NoteTaken(victim, *it->second, tri, bc, sweep, kind, sl, sw);
+					if (RealBloodAPI::Scar sc; LastingActor(victim) && MakeScar(*it->second, tri, bc, sweep, kind, sl, sw, sc))
+						NoteLasting(victim, *it->second, tri, sc, heavy);
+				}
 			}
 			return made;
 		}
@@ -6909,6 +6933,16 @@ namespace RB::Bodies
 		set.next = 0.f;
 		Dbg("scars: actor {:08X} carries {}", a_actor, set.scars.size());
 	}
+	void InstallScars()
+	{
+		auto* ser = SKSE::GetSerializationInterface();
+		if (!ser) { spdlog::warn("scars: no SKSE co-save - lasting scars are not kept"); return; }
+		ser->SetUniqueID('RBLD');
+		ser->SetSaveCallback(SaveLasting);
+		ser->SetLoadCallback(LoadLasting);
+		ser->SetRevertCallback(RevertLasting);
+		spdlog::info("scars: lasting scars of the player and companions kept in the SKSE co-save");
+	}
 	void ClearScars()
 	{
 		std::scoped_lock l(g_lock);
@@ -7077,7 +7111,11 @@ namespace RB::Bodies
 			PaintBruise(*b, t, bc, fh.stage, b->rng);
 			Dbg("face: bruise stage {} painted ({:.1f} units from the aim)", fh.stage, gapU);
 			if (auto* fr = fh.stage >= 2 && fh.head->GetUserData() ? fh.head->GetUserData()->As<RE::Actor>() : nullptr)
+			{
 				NoteTaken(fr, *b, t, bc, V3{ fh.fwd.y, -fh.fwd.x, 0.35f }, RealBloodAPI::kSplit, 1.8f, 0.42f);
+				if (RealBloodAPI::Scar sc; LastingActor(fr) && MakeScar(*b, t, bc, V3{ fh.fwd.y, -fh.fwd.x, 0.35f }, RealBloodAPI::kSplit, 1.8f, 0.42f, sc))
+					NoteLasting(fr, *b, t, sc, false);
+			}
 			// harder punches split the skin and bleed
 			if (fh.stage >= 2 || b->rng() < (fh.stage == 1 ? 0.35f : 0.12f)) {
 				b->wounds.push_back(MakeWound(t, bc, fh.stage >= 3 ? 2.6f : 1.6f, false, b->rng));
@@ -7103,6 +7141,7 @@ namespace RB::Bodies
 		WatchDead();
 		ProcessStumpPools();
 		g_prof.Mark("dismember");
+		StepLasting();
 		StepScars();
 		g_prof.Mark("scars");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;

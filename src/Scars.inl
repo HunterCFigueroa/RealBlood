@@ -15,6 +15,8 @@
 			bool                                             told = false;
 		};
 		std::unordered_map<std::uint32_t, ScarSet> g_scars;
+		// no overlaps: room for a new wound beside the person's scars and fresh wounds (LastingScars.inl)
+		bool FitTaken(RE::Actor* a, Body& b, std::int32_t tri, RealBloodAPI::Scar& sc, std::vector<TakenWound>& list);
 
 		// the bones every body has: a scar on any other (cloth, hair, the soft parts of one body mod) could be lost
 		// with a change of clothes
@@ -57,6 +59,7 @@
 				std::erase_if(g_taken, [](auto& e) { return e.second.empty() || g_time - e.second.back().t > 600.f; });
 			auto& list = g_taken[a->GetFormID()];
 			std::erase_if(list, [](const TakenWound& w) { return g_time - w.t > 600.f; });
+			if (!FitTaken(a, b, tri, sc, list)) return;
 			if (list.size() >= 24) list.erase(list.begin());
 			list.push_back({ sc, g_time });
 		}

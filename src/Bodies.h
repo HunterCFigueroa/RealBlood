@@ -19,5 +19,6 @@ namespace RB::Bodies
 	std::uint32_t TakenWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max);
 	void          SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count);
 	void          ClearScars();
+	void          InstallScars();   // at plugin load: lasting scars in the SKSE co-save
 	void Update(float a_dt);
 }
