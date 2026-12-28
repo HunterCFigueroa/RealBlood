@@ -1,6 +1,6 @@
 # Real Blood
 
-Real Blood is an SKSE plugin for Skyrim Special Edition and Anniversary Edition. Blood is simulated instead of
+Real Blood is an SKSE plugin for Skyrim 1.6 (Anniversary Edition); on 1.5.97 it turns itself off. Blood is simulated instead of
 stamped: wounds bleed runs that flow over the skin and clothes, drops fly and stain whoever and whatever they
 land on, cuts and punctures get depth, and stumps from dismemberment mods bleed down the body.
 

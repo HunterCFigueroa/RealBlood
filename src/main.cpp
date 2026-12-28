@@ -197,8 +197,14 @@ namespace RB
     }
 }
 
+// for other plugins (src/RealBloodAPI.h)
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_ApiVersion() { return REL::Module::IsAE() ? RealBloodAPI::kVersion : 0; }
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_GetWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max) { return RB::Bodies::TakenWounds(a_actor, a_out, a_max); }
+extern "C" __declspec(dllexport) void          RealBlood_SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count) { RB::Bodies::SetScars(a_actor, a_scars, a_count); }
+extern "C" __declspec(dllexport) void          RealBlood_ClearScars() { RB::Bodies::ClearScars(); }
+
 SKSEPluginInfo(
-    .Version = REL::Version{ 0, 9, 34, 0 },
+    .Version = REL::Version{ 0, 9, 39, 0 },
     .Name = "RealBlood"sv,
     .Author = "MrSkarKasm"sv,
     .StructCompatibility = SKSE::StructCompatibility::Independent,
@@ -208,15 +214,20 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 {
     SKSE::Init(a_skse);
     RB::SetupLog();
-    SKSE::log::info("Real Blood 0.9.34 + draugr blood + permanent scars (cloud build) loading");
-    // Real Blood is made on Skyrim 1.6 (Anniversary Edition). On 1.5.97 it runs without the parts hooked at addresses
-    // known only for 1.6: the wound shader (wounds are flat dark), cut drawing, and the game's decal calls (no world
-    // blood, no game hit decals turned into runs). Untested on 1.5.97.
-    if (REL::Module::IsAE())
-        RB::WoundShader::InstallEarly();
-    else
-        SKSE::log::warn("Skyrim {}: running without the wound shader, cut drawing and world blood (1.6 only for now)",
+    SKSE::log::info("Real Blood 0.9.39 loading");
+    // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
+    // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
+    if (!REL::Module::IsAE()) {
+        SKSE::log::warn("Real Blood needs Skyrim 1.6 (Anniversary Edition); this game is {} - Real Blood is off",
             REL::Module::get().version().string());
+        SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
+            if (a_msg->type == SKSE::MessagingInterface::kDataLoaded)
+                RE::DebugMessageBox("Real Blood needs Skyrim 1.6 (Anniversary Edition) and the Address Library file for it. "
+                                    "It is turned off on this version of the game.");
+        });
+        return true;
+    }
+    RB::WoundShader::InstallEarly();
     RB::InstallHooks();
     RB::Bodies::InstallScars();
     SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {

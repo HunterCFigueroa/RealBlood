@@ -12,6 +12,7 @@
 #include "PrecisionAPI.h"
 #include "WoundShader.h"
 #include "CutDraw.h"
+#include "ScarPaint.h"
 #include "gore/cutmesh.h"
 
 #include <atomic>
@@ -66,10 +67,10 @@ namespace RB::Bodies
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
 			float         voxelCm = 0.5f;          // voxel size, cm
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
-			bool          drawCuts = true;         // sword cuts open the skin for real (CutDraw.h); off: painted only
+			bool          drawCuts = false;        // abandoned, off since 0.9.37: opened skin (CutDraw.h). Cuts are painted
 			float         cutWidth = 0.32f;        // how far a cut gapes (1 = as wide as the painted slash)
 			float         cutDepth = 2.0f;         // how deep it goes in the middle, game units
-			bool          armourDents = true;      // heavy armour dents, and is cut through the likelier the lower the victim's health
+			bool          armourDents = false;     // abandoned, off since 0.9.37 (needs drawCuts): heavy armour dents, and is cut through the likelier the lower the victim's health
 			float         dentDepth = 0.45f;       // game units
 			float         dropScale = 1.0f;       // size of the drawn drops
 			// colour of the drawn drops (their effect shader is unlit, so it is set dark to sit with the lit wounds)
@@ -106,25 +107,21 @@ namespace RB::Bodies
 			float         wallRunWidth = 2.0f;    // wall runs wider than TTWVR's 3.5-10 mm (those were too thin to see in Skyrim)
 			float         wallRunLength = 2.5f;   // and longer: blood soaks into the wall this many times slower
 			bool          replaceWorldBlood = true; // the game's / Sanguine Symphony's floor and wall blood is drawn with our textures
-			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
-			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
-			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
-			// permanent scars (BodyScars.inl): healed wounds on the player and companions, kept in the save
-			bool          scars = true;
+			bool          scars = true;           // healed scars other plugins ask for (RealBloodAPI.h), and lasting scars
+			float         scarStrength = 1.0f;    // how much they stand out from the skin
+			// lasting scars (LastingScars.inl): healed wounds on the player and companions, kept in the save
 			bool          scarsPlayer = true;
 			bool          scarsCompanions = true;
 			float         scarHealHours = 6.f;     // game hours before a wound has healed (into a scar, or clean)
 			float         scarChanceCut = 0.6f;    // chance a cut leaves a scar (a heavy cut: +0.4)
-			float         scarChanceHole = 0.5f;   // ... an arrow or a stab
-			float         scarChanceBlunt = 0.15f; // ... skin split by a blunt hit
-			float         scarSpacing = 1.0f;      // game units of clear skin kept between two scars
+			float         scarChanceHole = 0.5f;   // ... an arrow
+			float         scarChanceBlunt = 0.15f; // ... skin split by a blunt hit or a punch
+			float         scarSpacing = 0.5f;      // game units of clear skin kept between two scars (rivals' too)
 			float         scarNudge = 4.0f;        // farthest a new scar is moved to keep clear of older ones (no room: no scar)
-			std::uint32_t maxScars = 48;           // scars kept on one person
-			float         scarWidth = 1.0f;        // width of the scars
-			float         scarOpacity = 0.8f;      // how much of the skin under a scar the scar covers
-			float         scarR = 0.86f, scarG = 0.68f, scarB = 0.64f;   // scar colour (pale, a little pink)
-			bool          scarStitches = true;     // some heavy cuts heal with stitch marks across them
-			float         scarReach = 5.0f;        // a scar shows on skin this close to where the wound was (the wound may have been on armour)
+			std::uint32_t maxScars = 48;           // lasting scars kept on one person
+			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
+			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
+			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
 		} s;
 
 		void LoadSettings()
@@ -204,13 +201,8 @@ namespace RB::Bodies
 					else if (k == "uStainsPerFrame") s.stainsPerFrame = std::max<std::uint32_t>(1, std::stoul(v));
 					else if (k == "bReplaceWorldBlood") s.replaceWorldBlood = std::stoi(v) != 0;
 					else if (k == "bMonsterBlood") s.monsterBlood = std::stoi(v) != 0;
-					else if (k == "bRottenBlood") s.rottenBlood = std::stoi(v) != 0;
-					else if (k == "sRottenRaces") {
-						std::string w;
-						for (char c : v) if (!isspace((unsigned char)c)) w += char(std::tolower((unsigned char)c));
-						s.rottenRaces = w;
-					}
 					else if (k == "bScars") s.scars = std::stoi(v) != 0;
+					else if (k == "fScarStrength") s.scarStrength = std::clamp(std::stof(v), 0.1f, 1.5f);
 					else if (k == "bScarsOnPlayer") s.scarsPlayer = std::stoi(v) != 0;
 					else if (k == "bScarsOnCompanions") s.scarsCompanions = std::stoi(v) != 0;
 					else if (k == "fScarHealHours") s.scarHealHours = std::clamp(std::stof(v), 0.f, 24.f * 30.f);
@@ -220,13 +212,12 @@ namespace RB::Bodies
 					else if (k == "fScarSpacing") s.scarSpacing = std::clamp(std::stof(v), 0.f, 10.f);
 					else if (k == "fScarNudge") s.scarNudge = std::clamp(std::stof(v), 0.f, 20.f);
 					else if (k == "uMaxScars") s.maxScars = std::min<std::uint32_t>(std::stoul(v), 200);
-					else if (k == "fScarWidth") s.scarWidth = std::clamp(std::stof(v), 0.2f, 4.f);
-					else if (k == "fScarOpacity") s.scarOpacity = std::clamp(std::stof(v), 0.f, 1.f);
-					else if (k == "fScarRed") s.scarR = std::clamp(std::stof(v), 0.f, 1.f);
-					else if (k == "fScarGreen") s.scarG = std::clamp(std::stof(v), 0.f, 1.f);
-					else if (k == "fScarBlue") s.scarB = std::clamp(std::stof(v), 0.f, 1.f);
-					else if (k == "bScarStitches") s.scarStitches = std::stoi(v) != 0;
-					else if (k == "fScarReach") s.scarReach = std::clamp(std::stof(v), 0.5f, 20.f);
+					else if (k == "bRottenBlood") s.rottenBlood = std::stoi(v) != 0;
+					else if (k == "sRottenRaces") {
+						std::string w;
+						for (char c : v) if (!isspace((unsigned char)c)) w += char(std::tolower((unsigned char)c));
+						s.rottenRaces = w;
+					}
 					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
 					else if (k == "bReadAhead") s.readAhead = std::stoi(v) != 0;
 				} catch (...) {}
@@ -365,18 +356,6 @@ namespace RB::Bodies
 			RunPoint last{};
 		};
 
-		// a scar waiting for a piece's blood layer to be painted into (BodyScars.inl)
-		struct ScarPaint
-		{
-			std::uint32_t         id = 0;
-			std::uint8_t          type = 0;   // ScarType
-			bool                  heavy = false;
-			std::uint32_t         seed = 1;
-			float                 w = 0.3f;   // half width, game units
-			std::vector<RunPoint> pts;        // its line on the piece (one point: a round or short scar)
-			std::vector<float>    u;          // where along the scar each point is (0..1)
-		};
-
 		struct Body
 		{
 			RE::NiPointer<RE::BSTriShape> geom;
@@ -419,7 +398,8 @@ namespace RB::Bodies
 			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
 			struct Crater { std::int32_t tri; V3 bc; float r; };
 			std::vector<Crater>                       pendingCraters;
-			std::vector<ScarPaint>                    pendingScars;   // healed scars waiting for the sheet
+			std::vector<Scars::Shape>                 pendingScars;      // healed scars waiting for the sheet
+			std::uint32_t                             scarsWanted = 0;   // how many of the person's scars the sheet has looked at once they are on
 			// wounds with depth (TTWVR-style): redrawn from the camera's angle so their insides show
 			struct DepthFeat { std::int32_t tri; V3 bc; float ax, ay, bx, by, w, D; bool hole; float lvx = 99.f, lvy = 99.f; };
 			std::vector<DepthFeat>                    depth;
@@ -1010,7 +990,6 @@ namespace RB::Bodies
 			if (L < 0.2f)
 				return;
 			const V3 side = norm(cross(n, along));
-			if (!g_addDecal.address()) return;   // (1.5.97: the decal hook isn't there)
 			DecalData d = b.tmpl;
 			const V3  mid = (p0 + p1) * 0.5f;
 			d.at<V3>(kOrigin) = mid + n * 2.f;
@@ -1065,8 +1044,8 @@ namespace RB::Bodies
 			bool                                dyn = false;
 			bool                                partLogged = false;
 			bool                                noTrench = false;     // the cut being painted is open for real: no painted depth
+			std::uint32_t                       scarsDone = 0;        // how many of the person's scars were looked at for this piece
 			bool                                woundTried = false;   // the wound layer is laid the first time a wound gets depth
-			std::vector<std::uint32_t>          scars;                // ids of the scars painted into this layer
 			~Sheet()
 			{
 				if (overlay && overlay->parent)
@@ -1087,13 +1066,9 @@ namespace RB::Bodies
 		void ConstructAlpha(RE::NiAlphaProperty* a)
 		{
 			using ctor_t = void* (*)(void*);
+			static REL::Relocation<ctor_t> niPropertyCtor{ REL::ID(70524) };
 			std::memset(static_cast<void*>(a), 0, 0x38);
-			if (REL::Module::IsAE()) {
-				static REL::Relocation<ctor_t> niPropertyCtor{ REL::ID(70524) };   // an AE id: on 1.5.97 it is other code
-				niPropertyCtor(a);
-			}
-			// (on 1.5.97 the zeroed object stands in for the base constructor: no name, no extra data, no controllers,
-			// a reference count of 0, which is all NiProperty's constructor sets)
+			niPropertyCtor(a);
 			*reinterpret_cast<std::uintptr_t*>(a) = RE::VTABLE_NiAlphaProperty[0].address();
 			// blend src alpha / inv src alpha + alpha test (greater than 8)
 			*reinterpret_cast<std::uint16_t*>(reinterpret_cast<std::uint8_t*>(a) + 0x30) = 0x00ED | 0x0200 | 0x1000;
@@ -1318,7 +1293,8 @@ namespace RB::Bodies
 			float wd = -1.f;
 			for (auto it = g_frozen.begin(); it != g_frozen.end(); ++it) {
 				auto* g = it->second.geom.get();
-				const float d = g && g->parent ? len(P3(g->worldBound.center) - me) : 1e9f;
+				float d = g && g->parent ? len(P3(g->worldBound.center) - me) : 1e9f;
+				if (it->second.sheet && it->second.sheet->scarsDone > 0) d *= 0.001f;   // someone's scars: the last to go
 				if (d > wd) { wd = d; worst = it; }
 			}
 			if (worst == g_frozen.end()) return false;
@@ -2258,7 +2234,10 @@ namespace RB::Bodies
 			float                                     used = 0.f;
 		};
 		std::unordered_map<const void*, ReadMesh> g_reads;
-		constexpr std::size_t kMaxReads = 40, kMaxReadVerts = 300000;
+		// The cache is limited by vertices (roughly 100-150 bytes each with their triangles, so 100-150 MB when full).
+		// It was 40 meshes: two people in full gear are more than that, and kept throwing out each other's.
+		// The entry limit only stops a pile of tiny meshes.
+		constexpr std::size_t kMaxReads = 1024, kMaxReadVerts = 1000000, kMaxPieceVerts = 75000;
 
 		// the partition this piece is read from, and a check of its vertices (a body morph can rewrite them in place)
 		RE::NiSkinPartition* ReadSource(const Body& b, const void*& raw, std::uint64_t& hash)
@@ -2301,7 +2280,8 @@ namespace RB::Bodies
 		{
 			ReadMesh r;
 			auto* sp = ReadSource(b, r.raw, r.hash);
-			if (!sp || b.rest.size() > kMaxReadVerts / 4) return;
+			if (!sp || b.rest.size() > kMaxPieceVerts) return;
+			g_reads.erase(sp);   // (an older read of the same piece must not count against the limit)
 			std::size_t verts = b.rest.size();
 			for (auto& [k, x] : g_reads) verts += x.rest.size();
 			while (!g_reads.empty() && (g_reads.size() >= kMaxReads || verts > kMaxReadVerts)) {
@@ -2340,6 +2320,29 @@ namespace RB::Bodies
 		std::vector<std::unique_ptr<ReadJob>> g_readJobs;   // waiting or done, owned by the game thread
 		float g_readScanNext = 0.f;
 
+		// Pieces the worker could not read (too few triangles, or no reading poses right): they were read again on
+		// every scan, twice a second. Now 10 s later, then 20, 40 ... up to 5 minutes, or at once when the piece's
+		// vertices have changed. Only the read ahead waits: a hit still reads the piece itself.
+		struct FailedRead
+		{
+			const void*   raw = nullptr;
+			std::uint64_t hash = 0;
+			float         next = 0.f, wait = 0.f;
+		};
+		std::unordered_map<const void*, FailedRead> g_failedReads;   // by skin partition (never followed)
+
+		void NoteFailedRead(const ReadJob& j)
+		{
+			if (g_failedReads.size() >= 1024) g_failedReads.clear();
+			auto& f = g_failedReads[j.part.get()];
+			const bool same = f.raw == j.raw && f.hash == j.hash;
+			f.raw = j.raw;
+			f.hash = j.hash;
+			f.wait = same ? std::min(f.wait * 2.f, 300.f) : 10.f;
+			f.next = g_time + f.wait;
+			Dbg("read ahead: '{}' could not be read, next try in {:.0f} s", j.name, f.wait);
+		}
+
 		void StartReadWorker()
 		{
 			if (g_readWorker) return;
@@ -2374,7 +2377,9 @@ namespace RB::Bodies
 			for (auto it = g_readJobs.begin(); it != g_readJobs.end();) {
 				auto& j = **it;
 				if (!j.done.load(std::memory_order_acquire)) { ++it; continue; }
-				if (j.ok) {
+				if (!j.ok) NoteFailedRead(j);
+				else {
+					g_failedReads.erase(j.part.get());
 					const void* raw = nullptr;
 					std::uint64_t hash = 0;
 					auto* sp = ReadSource(*j.body, raw, hash);
@@ -2397,6 +2402,8 @@ namespace RB::Bodies
 					if (auto a = h.get(); a && !a->IsDead() && a->IsInCombat() && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f)
 						actors.push_back(a.get());
 			int added = 0;
+			std::unordered_set<const void*> seen;   // meshes in this fight, each counted once
+			std::size_t fightVerts = 0;
 			for (auto* a : actors) {
 				if (added >= 12) break;
 				RE::BSVisit::TraverseScenegraphGeometries(a->Get3D(false), [&](RE::BSGeometry* g) {
@@ -2408,7 +2415,14 @@ namespace RB::Bodies
 					auto* si = t->GetGeometryRuntimeData().skinInstance.get();
 					if (!si || !si->skinData || !si->bones || !si->skinPartition) return RE::BSVisit::BSVisitControl::kContinue;
 					auto* sp = si->skinPartition.get();
-					if (g_reads.contains(sp) || sp->vertexCount > kMaxReadVerts / 4 || sp->vertexCount < 3) return RE::BSVisit::BSVisitControl::kContinue;
+					if (sp->vertexCount > kMaxPieceVerts || sp->vertexCount < 3 || !seen.insert(sp).second) return RE::BSVisit::BSVisitControl::kContinue;
+					// a fight with more than the cache holds: the rest is read when hit, not read ahead over and over
+					if (fightVerts + sp->vertexCount > kMaxReadVerts) return RE::BSVisit::BSVisitControl::kContinue;
+					fightVerts += sp->vertexCount;
+					if (auto kept = g_reads.find(sp); kept != g_reads.end()) {
+						kept->second.used = g_time;   // (still in the fight: older ones go first)
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
 					if (std::any_of(g_readJobs.begin(), g_readJobs.end(), [&](auto& j) { return j->part.get() == sp; }))
 						return RE::BSVisit::BSVisitControl::kContinue;
 					auto j = std::make_unique<ReadJob>();
@@ -2416,6 +2430,8 @@ namespace RB::Bodies
 					j->body->geom = RE::NiPointer<RE::BSTriShape>(t);
 					j->body->kind = KindOf(t->GetUserData());
 					if (!ReadSource(*j->body, j->raw, j->hash)) return RE::BSVisit::BSVisitControl::kContinue;
+					if (auto f = g_failedReads.find(sp); f != g_failedReads.end() && g_time < f->second.next && f->second.raw == j->raw && f->second.hash == j->hash)
+						return RE::BSVisit::BSVisitControl::kContinue;
 					j->geom = RE::NiPointer<RE::BSTriShape>(t);
 					j->part = RE::NiPointer<RE::NiSkinPartition>(sp);
 					j->name = t->name.c_str() ? t->name.c_str() : "";
@@ -3385,7 +3401,6 @@ namespace RB::Bodies
 			return len(a + ab * t - p);
 		}
 
-#include "BodyScars.inl"
 #include "BodyCuts.inl"
 
 		bool WoundAt(RE::BSTriShape* tri, const V3& o, const V3& cutAxis, float H, float width, const V3& dir, bool a_cut, float a_maxGap, DecalData* d)
@@ -3513,8 +3528,6 @@ namespace RB::Bodies
 						else b.pending.push_back({ line[0], line[0], 0.62f * std::clamp(width / 18.f, 0.6f, 1.5f), true });
 					}
 					Dbg("  cut walked along the surface: {} points ({} / {} each way)", n, pts[1].size(), pts[0].size());
-					// on the player or a companion it may heal into a scar
-					NoteScar(b, tri, line, pts[1].size(), 0.3f * std::clamp(width / 18.f, 0.6f, 1.5f), kScarCut, heavy, g_woundSerial + 1);
 					// runs leave from points on the cut as it was actually drawn (it curves now)
 					for (auto& r : b.wounds.back().runs) {
 						const auto& lp = line[std::min<std::size_t>(line.size() - 1, std::size_t(b.rng() * float(line.size())))];
@@ -3526,7 +3539,6 @@ namespace RB::Bodies
 				// blunt hits and arrows: a small split
 				const RunPoint c{ bt, bb, 1.f, 0.f };
 				b.pending.push_back({ c, c, 0.9f * std::clamp(width / 16.f, 0.6f, 1.4f), true });
-				NoteScar(b, tri, std::vector<RunPoint>{ c }, 0, 0.35f * std::clamp(width / 16.f, 0.6f, 1.4f), kScarSplit, heavy, g_woundSerial + 1);
 			}
 			b.emits.emplace_back(b.wounds.back().runs.size());
 			b.woundTime.push_back(b.clock);
@@ -4636,6 +4648,9 @@ namespace RB::Bodies
 			return false;
 		}
 
+#include "Scars.inl"
+#include "LastingScars.inl"
+
 		// a wound across the blade's path: the cut runs along the swing, the blow goes into the body
 		void DumpGore(Body& b, std::int32_t tri, const V3& bc, const V3& pos, const V3& vel, const V3& n, bool heavy, bool blade, const char* why);
 		void ProfMark(const char* a_section);   // the frame profiler (defined with it, below)
@@ -4687,7 +4702,19 @@ namespace RB::Bodies
 					else Dbg("gore: hit on heavy armour '{}' - no cut (it dents, later)", piece->name.c_str());
 				}
 			}
-			return WoundAt(piece, q, sweep, H, width, len(vel) > 1e-3f ? norm(vel) : n * -1.f, blade, 4.f, nullptr);
+			const auto before = g_woundSerial;
+			const bool made = WoundAt(piece, q, sweep, H, width, len(vel) > 1e-3f ? norm(vel) : n * -1.f, blade, 4.f, nullptr);
+			if (made && g_woundSerial != before) {
+				const bool hole = std::string_view(why) == "arrow";
+				const int   kind = hole ? RealBloodAPI::kHole : blade ? RealBloodAPI::kCut : RealBloodAPI::kSplit;
+				const float sl = hole ? 0.f : blade ? 0.42f * H : 3.f, sw = hole ? 1.5f : blade ? (heavy ? 0.62f : 0.5f) : 0.7f;
+				if (auto it = g_bodies.find(piece); it != g_bodies.end()) {
+					NoteTaken(victim, *it->second, tri, bc, sweep, kind, sl, sw);
+					if (RealBloodAPI::Scar sc; LastingActor(victim) && MakeScar(*it->second, tri, bc, sweep, kind, sl, sw, sc))
+						NoteLasting(victim, *it->second, tri, sc, heavy);
+				}
+			}
+			return made;
 		}
 
 		// ---- where every attacker's blade has been over the last half second (grip and tip, world space)
@@ -5261,9 +5288,7 @@ namespace RB::Bodies
 						auto it = g_bodies.find(lw->second.geom);
 						if (it != g_bodies.end()) {
 							Rng rr; rr.s = std::uint32_t(g_frame * 2246822519u) | 1u;
-							const float holeR = 0.9f + rr() * 0.4f;
-							PaintCrater(*it->second, lw->second.tri, lw->second.bc, holeR);
-							ScarHole(victim->GetFormID(), lw->second.serial, holeR);   // (heals into a round scar)
+							PaintCrater(*it->second, lw->second.tri, lw->second.bc, 0.9f + rr() * 0.4f);
 							Dbg("arrow hole on '{}'", lw->second.geom->name.c_str());
 							// the game sticks the arrow model in at a rough spot: move it to the hole
 							if (s.moveStuckArrows && lh.arrow && len(lh.vel) > 10.f && g_arrowFixes.size() < 32)
@@ -6856,7 +6881,7 @@ namespace RB::Bodies
 		}
 		WoundShader::SetParams(s.woundUnits, s.woundDepth);
 		if (s.drawCuts && REL::Module::IsAE()) CutDraw::Install();
-		if (!WoundShader::Active() && REL::Module::IsAE())
+		if (!WoundShader::Active())
 			if (auto* rd = RE::BSGraphics::Renderer::GetRendererData(); rd && rd->forwarder && rd->context)
 				WoundShader::LateHook(rd->forwarder, rd->context);
 		static HitSink sink;
@@ -6883,6 +6908,48 @@ namespace RB::Bodies
 		spdlog::info("hits: Precision blade contacts {}", g_precision ? "on - wounds where the blade touched" : "could not register");
 	}
 
+	std::uint32_t TakenWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max)
+	{
+		std::scoped_lock l(g_lock);
+		auto it = g_taken.find(a_actor);
+		if (it == g_taken.end() || !a_out) return 0;
+		std::uint32_t n = 0;
+		for (auto w = it->second.rbegin(); w != it->second.rend() && n < a_max; ++w)
+			if (g_time - w->t <= 600.f) a_out[n++] = w->scar;
+		return n;
+	}
+	void SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count)
+	{
+		std::scoped_lock l(g_lock);
+		if (!a_scars || a_count == 0) { g_scars.erase(a_actor); return; }
+		std::vector<RealBloodAPI::Scar> v(a_scars, a_scars + std::min<std::uint32_t>(a_count, 32));
+		for (auto& sc : v) {
+			sc.bone[sizeof(sc.bone) - 1] = 0;
+			for (float* f : { &sc.pos[0], &sc.pos[1], &sc.pos[2], &sc.axis[0], &sc.axis[1], &sc.axis[2], &sc.length, &sc.width })
+				if (!std::isfinite(*f)) *f = 0.f;
+		}
+		auto& set = g_scars[a_actor];
+		set.scars = std::move(v);
+		set.next = 0.f;
+		Dbg("scars: actor {:08X} carries {}", a_actor, set.scars.size());
+	}
+	void InstallScars()
+	{
+		auto* ser = SKSE::GetSerializationInterface();
+		if (!ser) { spdlog::warn("scars: no SKSE co-save - lasting scars are not kept"); return; }
+		ser->SetUniqueID('RBLD');
+		ser->SetSaveCallback(SaveLasting);
+		ser->SetLoadCallback(LoadLasting);
+		ser->SetRevertCallback(RevertLasting);
+		spdlog::info("scars: lasting scars of the player and companions kept in the SKSE co-save");
+	}
+	void ClearScars()
+	{
+		std::scoped_lock l(g_lock);
+		g_scars.clear();
+		g_taken.clear();
+	}
+
 	void SetRunTextureSet(const RE::BGSTextureSet* a_ts) { g_runTS = a_ts; }
 	void AddBruiseTextureSet(const RE::BGSTextureSet* a_ts) { g_bruise.insert(a_ts); }
 	void SetWorldTextureSets(int a_kind, const RE::BGSTextureSet* const (&a_stains)[3], const RE::BGSTextureSet* a_pool, const RE::BGSTextureSet* a_wall)
@@ -6893,17 +6960,6 @@ namespace RB::Bodies
 		g_wallTS[a_kind] = a_wall;
 	}
 	void SetCutTextureSet(const RE::BGSTextureSet* a_ts) { g_cutTS = a_ts; }
-
-	void InstallScars()
-	{
-		auto* ser = SKSE::GetSerializationInterface();
-		if (!ser) { spdlog::warn("scars: no SKSE co-save - scars are not kept"); return; }
-		ser->SetUniqueID('RBLD');
-		ser->SetSaveCallback(SaveScars);
-		ser->SetLoadCallback(LoadScars);
-		ser->SetRevertCallback(RevertScars);
-		spdlog::info("scars: kept in the SKSE co-save");
-	}
 
 
 	namespace
@@ -7054,6 +7110,12 @@ namespace RB::Bodies
 			if (t < 0 || gapU > 12.f) { Dbg("face: no face surface near the aim ({:.1f})", gapU); continue; }
 			PaintBruise(*b, t, bc, fh.stage, b->rng);
 			Dbg("face: bruise stage {} painted ({:.1f} units from the aim)", fh.stage, gapU);
+			if (auto* fr = fh.stage >= 2 && fh.head->GetUserData() ? fh.head->GetUserData()->As<RE::Actor>() : nullptr)
+			{
+				NoteTaken(fr, *b, t, bc, V3{ fh.fwd.y, -fh.fwd.x, 0.35f }, RealBloodAPI::kSplit, 1.8f, 0.42f);
+				if (RealBloodAPI::Scar sc; LastingActor(fr) && MakeScar(*b, t, bc, V3{ fh.fwd.y, -fh.fwd.x, 0.35f }, RealBloodAPI::kSplit, 1.8f, 0.42f, sc))
+					NoteLasting(fr, *b, t, sc, false);
+			}
 			// harder punches split the skin and bleed
 			if (fh.stage >= 2 || b->rng() < (fh.stage == 1 ? 0.35f : 0.12f)) {
 				b->wounds.push_back(MakeWound(t, bc, fh.stage >= 3 ? 2.6f : 1.6f, false, b->rng));
@@ -7079,6 +7141,7 @@ namespace RB::Bodies
 		WatchDead();
 		ProcessStumpPools();
 		g_prof.Mark("dismember");
+		StepLasting();
 		StepScars();
 		g_prof.Mark("scars");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;
@@ -7123,8 +7186,7 @@ namespace RB::Bodies
 			Body* q = nullptr;
 			for (auto& [k, bp] : g_bodies) {
 				Body& b = *bp;
-				if (b.idle < 3.f || !b.pendingSplats.empty() || !b.pending.empty() || !b.pendingCuts.empty() || !b.pendingCraters.empty() ||
-				    !b.pendingScars.empty()) continue;
+				if (b.idle < 3.f || !b.pendingSplats.empty() || !b.pending.empty() || !b.pendingCuts.empty() || !b.pendingCraters.empty() || !b.pendingScars.empty()) continue;
 				if (b.sheet && (b.sheet->dyn || b.sheet->wx1 >= b.sheet->wx0 || b.sheet->dx1 >= b.sheet->dx0)) continue;
 				if (!q || b.idle > q->idle) q = &b;
 			}
@@ -7159,15 +7221,11 @@ namespace RB::Bodies
 				if (b.sheetFailed) Dbg("sheet: none for '{}' - using decals", b.geom->name.c_str());
 			}
 			g_prof.Mark("new layers");
+			if (attached && b.sheet && !b.pendingScars.empty()) PaintScars(b);
 			if (b.sheet && !b.pendingCraters.empty()) {
 				auto pc = std::move(b.pendingCraters);
 				b.pendingCraters.clear();
 				for (auto& c : pc) PaintCrater(b, c.tri, c.bc, c.r);
-			}
-			if (b.sheet && !b.pendingScars.empty()) {
-				auto ps = std::move(b.pendingScars);
-				b.pendingScars.clear();
-				for (auto& sp : ps) PaintScar(b, sp);
 			}
 			if (b.sheet && !b.pendingCuts.empty()) {
 				// (each cut whole, in one pass, so its gash stays continuous; the rest wait once the frame is spent)
@@ -7231,9 +7289,8 @@ namespace RB::Bodies
 			b.idle = live ? 0.f : b.idle + a_dt;
 			// quiet for 20 s with nothing waiting: the layer is kept on the piece, the simulation is dropped
 			const bool freeze = attached && b.sheet && !b.sheet->dyn && b.idle > 20.f && b.pendingSplats.empty() && b.pending.empty() &&
-			                    b.pendingCuts.empty() && b.pendingCraters.empty() && b.pendingScars.empty() && b.sheet->wx1 < b.sheet->wx0 &&
-			                    b.sheet->dx1 < b.sheet->dx0;
-			if (!attached || (b.idle > 60.f && !b.sheet && b.pendingScars.empty()) || freeze) {
+			                    b.pendingCuts.empty() && b.pendingCraters.empty() && b.pendingScars.empty() && b.sheet->wx1 < b.sheet->wx0 && b.sheet->dx1 < b.sheet->dx0;
+			if (!attached || (b.idle > 60.f && !b.sheet) || freeze) {
 				Dbg("body '{}' done: {} wounds, {} streak decals{}", b.geom ? b.geom->name.c_str() : "?", b.wounds.size(), b.decals,
 					freeze ? " - its blood layer stays" : "");
 				if (freeze) g_frozen[b.geom.get()] = Frozen{ b.geom, std::move(b.sheet), g_time };
