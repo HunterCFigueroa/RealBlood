@@ -156,8 +156,16 @@
 			cv.nm = sh->nrm.empty() ? nullptr : sh->nrm.data();
 			cv.modelSpace = prop && prop->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals);
 			cv.flipGreen = s.flipGreen;
+			// (the player's and companions' layers fade: their scars' texels are marked to be left alone)
+			if (BloodFades(a)) {
+				if (sh->keep.empty()) sh->keep.assign(std::size_t(kSheetN) * kSheetN, 0);
+				cv.keep = sh->keep.data();
+			}
+			// (an upload that only carries scars is not fresh blood: it starts no fade)
+			const bool wasClean = sh->dx1 < sh->dx0 && sh->wx1 < sh->wx0 && sh->nx1 < sh->nx0;
 			std::size_t texels = 0;
 			for (auto& sc : b.pendingScars) texels += Scars::Paint(sk, sc, look, cv);
+			if (wasClean && cv.x1 >= cv.x0) sh->scarDirty = true;
 			if (cv.x1 >= cv.x0) {
 				sh->dx0 = std::min(sh->dx0, cv.x0); sh->dy0 = std::min(sh->dy0, cv.y0);
 				sh->dx1 = std::max(sh->dx1, cv.x1); sh->dy1 = std::max(sh->dy1, cv.y1);
@@ -226,7 +234,9 @@
 					if (sh && sh->scarsDone >= want) continue;
 					const std::uint32_t from = sh ? sh->scarsDone : 0;
 					if (auto n = set.none.find(t); n != set.none.end() && n->second >= want && from == 0) continue;
+					g_scarRead = true;
 					Body* b = GetBody(t, false, true);
+					g_scarRead = false;
 					if (!b || !b->uvOK || b->rest.empty()) continue;
 					worked = true;
 					const auto nrm = Scars::SmoothNormals(b->rest, b->mesh.idx, b->mesh.weld);

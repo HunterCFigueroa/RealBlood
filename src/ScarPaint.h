@@ -30,6 +30,7 @@ namespace RB::Scars
 		std::uint8_t* nm = nullptr;          // may be null
 		bool          modelSpace = true;     // the normal map holds model space normals (r = x, g = z, b = y)
 		bool          flipGreen = false;
+		std::uint8_t* keep = nullptr;        // may be null: set to 1 under every texel a scar covers
 		int           x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1;   // what was touched
 	};
 	struct Shape
@@ -226,6 +227,7 @@ namespace RB::Scars
 			for (int k = 0; k < 3; ++k)
 				q[k] = std::uint8_t(std::clamp(oa > 1e-3f ? (q[k] * top + cc[k] * a * (1.f - top)) / oa : cc[k], 0.f, 255.f));
 			q[3] = std::uint8_t(std::clamp(oa * 255.f + 0.5f, 0.f, 255.f));
+			if (cv.keep && a > 0.04f) cv.keep[key] = 1;
 			const int x = key % cv.n, y = key / cv.n;
 			if (cv.nm && top < 0.5f) {
 				auto* m = cv.nm + std::size_t(key) * 4;

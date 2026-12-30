@@ -122,6 +122,17 @@ namespace RB::Bodies
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 			bool          rottenBlood = true;     // draugr (and dragon priests) bleed dark, rotten blood, not red
 			std::string   rottenRaces = "draugr,dragonpriest";   // words in a race's editor ID or name that mean rotten blood
+			// the player's own blood (PlayerBlood.inl): where it comes from, how it goes away
+			bool          playerBlood = true;     // false: the player is kept clean (Shift + iCleanKey switches it in game)
+			float         splashRange = 100.f;    // someone else's blood lands on the player (and companions) only from this close
+			float         arteryPlayer = 0.2f;    // the artery chances above, times this, for the player and companions
+			float         fadeDelay = 60.f;       // seconds after the last fresh blood before the player's blood starts to fade
+			float         fadeTime = 240.f;       // seconds it takes to fade away after that (0: it never fades)
+			float         rainWash = 4.f;         // rain outdoors washes it this many times faster (and at once, no delay)
+			bool          washInWater = true;     // wading washes it fast, swimming at once
+			bool          cleanOnNewArea = true;  // clean when going through a load door or into another worldspace
+			std::uint32_t cleanKey = 207;         // DirectX scan code: wash the blood off now (207 End, 0 none); with Shift: keep clean on/off
+			bool          fadeCompanions = true;  // companions' blood fades, washes and is cleaned the same way
 		} s;
 
 		void LoadSettings()
@@ -220,10 +231,28 @@ namespace RB::Bodies
 					}
 					else if (k == "bDropModels") s.dropModels = std::stoi(v) != 0;
 					else if (k == "bReadAhead") s.readAhead = std::stoi(v) != 0;
+					else if (k == "bPlayerBlood") s.playerBlood = std::stoi(v) != 0;
+					else if (k == "fSplashRange") s.splashRange = std::clamp(std::stof(v), 0.f, 10000.f);
+					else if (k == "fArteryChancePlayer") s.arteryPlayer = std::clamp(std::stof(v), 0.f, 1.f);
+					else if (k == "fBloodFadeDelay") s.fadeDelay = std::clamp(std::stof(v), 0.f, 3600.f);
+					else if (k == "fBloodFadeTime") s.fadeTime = std::clamp(std::stof(v), 0.f, 36000.f);
+					else if (k == "fRainWash") s.rainWash = std::clamp(std::stof(v), 0.f, 100.f);
+					else if (k == "bWashInWater") s.washInWater = std::stoi(v) != 0;
+					else if (k == "bCleanOnNewArea") s.cleanOnNewArea = std::stoi(v) != 0;
+					else if (k == "iCleanKey") s.cleanKey = std::stoul(v, nullptr, v.find_first_of("xX") != std::string::npos ? 16 : 10);
+					else if (k == "bFadeCompanions") s.fadeCompanions = std::stoi(v) != 0;
 				} catch (...) {}
 			}
 			// an old ini's bDrawDrops=1 doesn't bring the models back: only bDropModels=1 does
 			if (!s.dropModels) s.drawDrops = false;
+		}
+
+		// the player, and companions with bFadeCompanions: their blood fades, washes off and can be cleaned (PlayerBlood.inl)
+		bool BloodFades(RE::Actor* a)
+		{
+			if (!a) return false;
+			if (a->IsPlayerRef()) return true;
+			return s.fadeCompanions && a->IsPlayerTeammate() && !a->IsDead();
 		}
 
 		// ---- kinds of blood: everything a creature leaks has its colour (the same three Sanguine Symphony has)
@@ -1046,6 +1075,16 @@ namespace RB::Bodies
 			bool                                noTrench = false;     // the cut being painted is open for real: no painted depth
 			std::uint32_t                       scarsDone = 0;        // how many of the person's scars were looked at for this piece
 			bool                                woundTried = false;   // the wound layer is laid the first time a wound gets depth
+			// fading (PlayerBlood.inl): what of the layer has ever been painted, when blood last landed, how far it has faded
+			int                                 ux0 = kSheetN, uy0 = kSheetN, ux1 = -1, uy1 = -1;
+			float                               bloodAt = -1.f;       // g_time of the last fresh blood (-1: none yet, scars only)
+			float                               faded = 0.f;          // 0..1 of the way to clean, since that blood
+			float                               applied = 0.f;        // of which this much has been painted into the layer
+			float                               passM = 1.f;          // the pass under way multiplies alpha by this
+			int                                 passRow = -1;         // the next row of that pass (-1: none under way)
+			bool                                fadeDirty = false;    // what is being uploaded is fading, not fresh blood
+			bool                                scarDirty = false;    // ... or scars
+			std::vector<std::uint8_t>           keep;                 // texels of scars: never faded (empty: none)
 			~Sheet()
 			{
 				if (overlay && overlay->parent)
@@ -2024,10 +2063,18 @@ namespace RB::Bodies
 				b.stat[0], b.stat[1], b.stat[2], b.stat[3], b.stat[4], b.stat[5], path.filename().string());
 		}
 
-		void UploadSheet(Body& b)
+		void UploadSheetOf(Sheet* sh)
 		{
-			auto* sh = b.sheet.get();
-			if (!sh || (sh->dx1 < sh->dx0 && sh->wx1 < sh->wx0))
+			if (!sh) return;
+			if (sh->nx1 >= sh->nx0 || sh->dx1 >= sh->dx0 || sh->wx1 >= sh->wx0) {
+				// (the part of the layer ever painted: a fade only goes over that)
+				for (auto [x0, y0, x1, y1] : { std::array<int, 4>{ sh->dx0, sh->dy0, sh->dx1, sh->dy1 }, std::array<int, 4>{ sh->wx0, sh->wy0, sh->wx1, sh->wy1 },
+						 std::array<int, 4>{ sh->nx0, sh->ny0, sh->nx1, sh->ny1 } })
+					if (x1 >= x0) { sh->ux0 = std::min(sh->ux0, x0); sh->uy0 = std::min(sh->uy0, y0); sh->ux1 = std::max(sh->ux1, x1); sh->uy1 = std::max(sh->uy1, y1); }
+				if (!sh->fadeDirty && !sh->scarDirty) { sh->bloodAt = g_time; sh->faded = sh->applied = 0.f; }
+				sh->fadeDirty = sh->scarDirty = false;
+			}
+			if (sh->dx1 < sh->dx0 && sh->wx1 < sh->wx0 && sh->nx1 < sh->nx0)
 				return;
 			auto* rd = RE::BSGraphics::Renderer::GetRendererData();
 			auto* ctx = rd ? rd->context : nullptr;
@@ -2052,6 +2099,7 @@ namespace RB::Bodies
 				sh->nx1 = sh->ny1 = -1;
 			}
 		}
+		void UploadSheet(Body& b) { UploadSheetOf(b.sheet.get()); }
 
 		RE::NiAVObject* Root(RE::NiAVObject* a);
 		// blood running under another piece (the neck under a collar, skin under a shirt) also shows on that piece
@@ -2466,6 +2514,9 @@ namespace RB::Bodies
 
 		// a_later: when the piece is not read yet and the frame has no time left, queue the read and return nothing
 		// (a drop landing on someone not yet bleeding read their whole body or armour in that frame: 13 ms)
+		bool g_scarRead = false;               // StepScars is reading a piece for its scars (a player kept clean still gets them)
+		bool g_keepClean = false;              // the player takes no blood (bPlayerBlood=0, or Shift + iCleanKey)
+		bool KeptClean(RE::BSTriShape* tri);   // PlayerBlood.inl: the player's pieces take no blood
 		Body* GetBody(RE::BSTriShape* tri, bool a_stump = false, bool a_later = false)
 		{
 			static std::unordered_set<const void*> failed2;
@@ -2476,6 +2527,7 @@ namespace RB::Bodies
 			if (failed2.contains(tri) && !(a_stump && stumpTries[tri] < 6)) { g_getBodyWhy = "it failed to read before"; return nullptr; }
 			if (tri && tri->name.c_str() && (std::string_view(tri->name.c_str()) == "RealBlood Sheet" || std::string_view(tri->name.c_str()) == "RealBlood Wound"))
 				return nullptr;   // our own red layer: paint the piece under it instead
+			if (!g_scarRead && KeptClean(tri)) { g_getBodyWhy = "the player is kept clean (bPlayerBlood)"; return nullptr; }
 			auto it = g_bodies.find(tri);
 			if (it != g_bodies.end())
 				return it->second.get();
@@ -2684,7 +2736,11 @@ namespace RB::Bodies
 			int         kind = kRed;
 			float       wait = 0.f;   // time it stood still because the frame's budget was spent: made up when it moves
 			bool        mute = false;   // only seen: leaves no mark where it lands (most drops of a stream)
+			bool          hasFrom = false;   // where it set off and whose body that was (looked at on its first step)
+			V3            from{};
+			std::uint32_t owner = 0;
 		};
+		bool SplashTooFar(RE::BSTriShape* a_piece, std::uint32_t a_owner, const V3& a_from, const V3& a_at);   // PlayerBlood.inl
 		// the drop model's effect shader draws unlit (full bright whatever the light): give it a dark blood colour.
 		// Absolute values, never scaled from what is there: the material can be shared by every drop.
 		void TintDrop(RE::NiAVObject* a_obj, int a_kind)
@@ -3120,6 +3176,14 @@ namespace RB::Bodies
 				d.wait = 0.f;
 				const int steps = std::clamp(int(std::lround(ddt * 60.f)), 1, 4);
 				const float hstep = ddt / float(steps);
+				if (!d.hasFrom) {
+					// whose body it left from: the person whose bounds hold the point it set off from
+					d.hasFrom = true;
+					d.from = d.p;
+					for (auto& root : roots)
+						if (len(P3(root->worldBound.center) - d.p) < root->worldBound.radius * 0.9f)
+							if (auto* ref = root->GetUserData()) { d.owner = ref->GetFormID(); break; }
+				}
 				for (int k = 0; k < steps && d.age >= 0.f; ++k) {
 					const V3 a = d.p;
 					d.v.z -= 686.6019f * hstep;
@@ -3133,6 +3197,8 @@ namespace RB::Bodies
 							auto* t = pc.t.get();
 							if (t == d.skip && d.age < 0.12f) continue;
 							if (len(P3(t->worldBound.center) - e) > t->worldBound.radius + 2.f) continue;
+							// (someone else's blood from farther than fSplashRange doesn't land on the player or a companion)
+							if (SplashTooFar(t, d.owner, d.from, e)) continue;
 							Body* b = GetBody(t, false, true);
 							// (no full pose per frame: the bones, the drop into the rest pose, and only the struck triangle posed)
 							if (!b || !PoseBones(*b)) continue;
@@ -4650,6 +4716,7 @@ namespace RB::Bodies
 
 #include "Scars.inl"
 #include "LastingScars.inl"
+#include "PlayerBlood.inl"
 
 		// a wound across the blade's path: the cut runs along the swing, the blow goes into the body
 		void DumpGore(Body& b, std::int32_t tri, const V3& bc, const V3& pos, const V3& vel, const V3& n, bool heavy, bool blade, const char* why);
@@ -6375,6 +6442,7 @@ namespace RB::Bodies
 				const bool neck = HasText(at, "neck");
 				if (neck) chance *= 3.f;
 				else if (HasText(at, "thigh") || HasText(at, "upperarm")) chance *= 1.4f;
+				if (BloodFades(a)) chance *= s.arteryPlayer;   // the player and companions don't spray for seconds at every hit
 				else if (HasText(at, "hand") || HasText(at, "foot") || HasText(at, "finger") || HasText(at, "toe")) chance *= 0.3f;
 				const float roll = g_stumpRng();
 				Dbg("artery: {} hit by {} at '{}' - chance {:.0f}%, {}", a->GetName(), arrow ? "an arrow" : "a blade", at, std::min(chance, 1.f) * 100.f,
@@ -6826,6 +6894,7 @@ namespace RB::Bodies
 	void Install(const std::unordered_set<const RE::BGSTextureSet*>* a_ours)
 	{
 		LoadSettings();
+		g_keepClean = !s.playerBlood;
 		{
 			std::error_code ec;
 			g_haveRottenDrop = std::filesystem::exists("Data/meshes/RealBlood/drop3.nif", ec);
@@ -6884,6 +6953,7 @@ namespace RB::Bodies
 		if (!WoundShader::Active())
 			if (auto* rd = RE::BSGraphics::Renderer::GetRendererData(); rd && rd->forwarder && rd->context)
 				WoundShader::LateHook(rd->forwarder, rd->context);
+		InstallCleanKey();
 		static HitSink sink;
 		if (auto* src = RE::ScriptEventSourceHolder::GetSingleton()) {
 			src->AddEventSink<RE::TESHitEvent>(&sink);
@@ -7144,6 +7214,8 @@ namespace RB::Bodies
 		StepLasting();
 		StepScars();
 		g_prof.Mark("scars");
+		StepPlayerBlood(a_dt);
+		g_prof.Mark("player blood");
 		std::uint32_t sheetsThisFrame = 0, cutsThisFrame = 0;
 		{
 			// queued splats, a little each frame for all bodies; each frame a different body goes first, so a
