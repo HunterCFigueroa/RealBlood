@@ -10,6 +10,8 @@
 //     what is bound. DrawIndexed checks one flag: is a wound texture bound in slot 0? Only then the draw
 //     is done with our pixel shader (built once per vertex-shader layout), and the game's state is put
 //     back right after.
+//  4. Skyrim VR draws both eyes side by side with one DrawIndexedInstanced (instance 0 left, 1 right). It gets the same
+//     treatment; the pixel shader takes the eye from the half of the viewport the pixel is in.
 #include "WoundShader.h"
 #include "CutDraw.h"
 
@@ -17,6 +19,7 @@
 #include <SKSE/SKSE.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -86,11 +89,13 @@ namespace RB::WoundShader
 		std::atomic<bool>                  g_enabled{ true };
 		std::atomic<float>                 g_maxDepth{ 7.0f };
 		std::atomic<float>                 g_camX{ 0.f }, g_camY{ 0.f }, g_camZ{ 0.f };   // eye, in the space the shaders' world positions use
+		std::atomic<EyeSource_t>           g_eyes{ nullptr };
 		bool                               g_woundBound = false;   // render thread only
 		void*                              g_curPS = nullptr;
 		void*                              g_curVS = nullptr;
 		void*                              g_curCB13 = nullptr;
 		void*                              g_device = nullptr;
+		void*                              g_context = nullptr;
 		void*                              g_cb = nullptr;
 		float                              g_cbDepth = -1.f;
 		bool                               g_failed = false;
@@ -101,6 +106,7 @@ namespace RB::WoundShader
 		using SetShader_t = void (*)(void*, void*, void* const*, std::uint32_t);
 		using SetCB_t = void (*)(void*, std::uint32_t, std::uint32_t, void* const*);
 		using DrawIndexed_t = void (*)(void*, std::uint32_t, std::uint32_t, std::int32_t);
+		using DrawIndexedInst_t = void (*)(void*, std::uint32_t, std::uint32_t, std::uint32_t, std::int32_t, std::uint32_t);
 		using UpdateSub_t = void (*)(void*, void*, std::uint32_t, const void*, const void*, std::uint32_t, std::uint32_t);
 		using CreateBuffer_t = HR (*)(void*, const void*, const void*, void**);
 		using Compile_t = HR (*)(const void*, std::size_t, const char*, const void*, void*, const char*, const char*, std::uint32_t, std::uint32_t, void**, void**);
@@ -110,6 +116,7 @@ namespace RB::WoundShader
 		SetShader_t    oPSSetShader = nullptr, oVSSetShader = nullptr;
 		SetCB_t        oPSSetCB = nullptr;
 		DrawIndexed_t  oDrawIndexed = nullptr;
+		DrawIndexedInst_t oDrawIndexedInst = nullptr;
 		Compile_t      pCompile = nullptr;
 
 		void Patch(void** a_vt, int a_idx, void* a_fn, void** a_orig)
@@ -164,12 +171,20 @@ namespace RB::WoundShader
 		}
 
 		// ---------------- our pixel shader ----------------
+		// where the lighting shader's per-geometry constants have the sun's colour (VR's hold more, for two eyes)
+#ifdef RB_VR
+#define RB_LIGHT_COLOR "c13"
+#else
+#define RB_LIGHT_COLOR "c1"
+#endif
 		std::string BuildSource(const VSInfo& vi, std::uint32_t targets, bool walls)
 		{
 			std::string src;
 			src += "Texture2D<float4> tWound : register(t0);\nSamplerState sWound : register(s0);\n";
-			src += "cbuffer PerGeometry : register(b2) { float4 DirLightDirection : packoffset(c0); float4 DirLightColor : packoffset(c1); };\n";
-			src += "cbuffer RealBlood : register(b13) { float4 gP0; };\n";
+			src += "cbuffer PerGeometry : register(b2) { float4 DirLightDirection : packoffset(c0); float4 DirLightColor : packoffset(" RB_LIGHT_COLOR "); };\n";
+			src += "cbuffer RealBlood : register(b13) { float4 gP0; float4 gP1; };\n";
+			// gP0: wound depth, eye. gP1: where the right eye's half of the target starts (in pixels), right eye
+			src += "float3 Eye(float x) { return x < gP1.x ? gP0.yzw : gP1.yzw; }\n";
 			src += "struct PSIn {\n float4 pos : SV_POSITION;\n";
 			const int top = std::max(vi.uvReg, vi.posReg);
 			for (int r = 1; r <= top; ++r) {
@@ -201,7 +216,7 @@ PSOut main(PSIn i)
 	else if (kind > 0.5) c = c.r * float3(0.72, 1.05, 0.13);
 	float light = 0.8;
 #ifdef HAS_POS
-	float3 P = i.wp.xyz - gP0.yzw;
+	float3 P = i.wp.xyz - Eye(i.pos.x);
 	float3 N = cross(ddx(P), ddy(P));
 	N = dot(N, N) > 1e-16 ? normalize(N) : float3(0, 0, 1);
 	if (dot(N, P) > 0) N = -N;
@@ -222,7 +237,7 @@ PSOut main(PSIn i)
 {
 	PSOut o = (PSOut)0;
 	float2 uv = i.uv.xy;
-	float3 P = i.wp.xyz - gP0.yzw;   // relative to the eye
+	float3 P = i.wp.xyz - Eye(i.pos.x);   // relative to the eye
 	float a0 = tWound.Sample(sWound, uv).a;
 	clip(a0 - 0.02);
 	// surface frame from screen-space derivatives: normal, and the gradients of u and v on the surface
@@ -344,18 +359,38 @@ PSOut main(PSIn i)
 			return ps;
 		}
 
-		void EnsureCB(void* a_ctx)
+		// where the right eye's half of the target begins, from the viewport the game has set
+		float SeamNow(void* a_ctx)
+		{
+			struct Viewport { float x, y, w, h, near_, far_; } vp[16]{};
+			std::uint32_t n = 16;
+			using RSGetViewports_t = void (*)(void*, std::uint32_t*, Viewport*);
+			reinterpret_cast<RSGetViewports_t>(VT(a_ctx)[95])(a_ctx, &n, vp);
+			return n ? vp[0].x + vp[0].w * 0.5f : 1e9f;
+		}
+
+		void EnsureCB(void* a_ctx, bool a_stereo = false)
 		{
 			if (!g_cb && g_device) {
-				struct BufDesc { std::uint32_t width, usage, bind, cpu, misc, stride; } bd{ 16, 0, 4 /*CONSTANT*/, 0, 0, 0 };
-				float init[4] = { g_maxDepth.load(), 0, 0, 0 };
+				struct BufDesc { std::uint32_t width, usage, bind, cpu, misc, stride; } bd{ 32, 0, 4 /*CONSTANT*/, 0, 0, 0 };
+				float init[8] = { g_maxDepth.load(), 0, 0, 0, 1e9f, 0, 0, 0 };
 				struct SubData { const void* mem; std::uint32_t pitch, slice; } sd{ init, 0, 0 };
 				reinterpret_cast<CreateBuffer_t>(VT(g_device)[3])(g_device, &bd, &sd, &g_cb);
 				g_cbDepth = init[0];
 			}
 			const float d = g_maxDepth.load();
 			if (g_cb) {
-				float v[4] = { d, g_camX.load(), g_camY.load(), g_camZ.load() };
+				float v[8] = { d, g_camX.load(), g_camY.load(), g_camZ.load(), 1e9f, 0, 0, 0 };
+				float eye[2][3]{};
+				if (auto src = g_eyes.load(); src && src(eye)) {
+					// (an eye is at most a few units from its own origin: anything else is not a camera we can use)
+					for (auto& e : eye)
+						for (float& x : e)
+							if (!(std::fabs(x) < 1000.f)) x = 0.f;
+					std::memcpy(v + 1, eye[0], 12);
+					std::memcpy(v + 5, eye[1], 12);
+				}
+				if (a_stereo) v[4] = SeamNow(a_ctx);
 				reinterpret_cast<UpdateSub_t>(VT(a_ctx)[48])(a_ctx, g_cb, 0, nullptr, v, 0, 0);
 				g_cbDepth = d;
 			}
@@ -412,6 +447,39 @@ PSOut main(PSIn i)
 		}
 
 		// ---------------- context hooks ----------------
+		void hkDrawIndexed(void* a_ctx, std::uint32_t a_count, std::uint32_t a_start, std::int32_t a_base);
+		void hkDrawIndexedInst(void* a_ctx, std::uint32_t a_count, std::uint32_t a_inst, std::uint32_t a_start, std::int32_t a_base, std::uint32_t a_first);
+
+		// The context's function table is not constant: on Flush the D3D11 runtime puts other versions of the draw (and
+		// copy, clear, update) entries in it, and the next one called puts the usual ones back. Each time our draw hooks
+		// are gone. The entries for setting state are left alone, so those hooks bring the draw hooks back when a wound
+		// is about to be drawn. Only the runtime's own functions are replaced: another mod's hook on top of ours leads to
+		// ours, and hooking that one again would go round in circles.
+		std::uintptr_t g_d3dBase = 0, g_d3dEnd = 0;
+		std::uint32_t  g_nRehooked = 0;
+		void KeepDrawHook(void** a_vt, int a_idx, void* a_ours, void** a_orig)
+		{
+			void* now = a_vt[a_idx];
+			if (now == a_ours) return;
+			const auto p = reinterpret_cast<std::uintptr_t>(now);
+			if (p < g_d3dBase || p >= g_d3dEnd) {
+				static int said = 0;
+				if (said < 2) { ++said; spdlog::info("wound shader: draw entry {} belongs to another mod now", a_idx); }
+				return;
+			}
+			Patch(a_vt, a_idx, a_ours, a_orig);
+			if (++g_nRehooked == 1) spdlog::info("wound shader: the renderer had replaced the draw entries - hooked again");
+		}
+		void KeepDrawHooks(void* a_ctx)
+		{
+			if (!g_d3dBase || a_ctx != g_context) return;
+			void** cv = VT(a_ctx);
+			KeepDrawHook(cv, 12, reinterpret_cast<void*>(&hkDrawIndexed), reinterpret_cast<void**>(&oDrawIndexed));
+#ifdef RB_VR
+			KeepDrawHook(cv, 20, reinterpret_cast<void*>(&hkDrawIndexedInst), reinterpret_cast<void**>(&oDrawIndexedInst));
+#endif
+		}
+
 		void hkPSSetSRV(void* a_ctx, std::uint32_t a_start, std::uint32_t a_num, void* const* a_srv)
 		{
 			if (a_start == 0 && a_num > 0) {
@@ -421,25 +489,31 @@ PSOut main(PSIn i)
 					for (auto& slot : g_wound)
 						if (slot.load(std::memory_order_relaxed) == s) { w = true; break; }
 				g_woundBound = w;
+				if (w) KeepDrawHooks(a_ctx);
 			}
 			oPSSetSRV(a_ctx, a_start, a_num, a_srv);
 		}
 		void hkPSSetShader(void* a_ctx, void* a_ps, void* const* a_ci, std::uint32_t a_n)
 		{
 			g_curPS = a_ps;
+			if (g_woundBound) KeepDrawHooks(a_ctx);
 			oPSSetShader(a_ctx, a_ps, a_ci, a_n);
 		}
 		void hkVSSetShader(void* a_ctx, void* a_vs, void* const* a_ci, std::uint32_t a_n)
 		{
 			g_curVS = a_vs;
+			if (g_woundBound) KeepDrawHooks(a_ctx);
 			oVSSetShader(a_ctx, a_vs, a_ci, a_n);
 		}
 		void hkPSSetCB(void* a_ctx, std::uint32_t a_start, std::uint32_t a_num, void* const* a_cb)
 		{
 			if (a_start <= 13 && 13 < a_start + a_num) g_curCB13 = a_cb ? a_cb[13 - a_start] : nullptr;
+			if (g_woundBound) KeepDrawHooks(a_ctx);
 			oPSSetCB(a_ctx, a_start, a_num, a_cb);
 		}
-		void hkDrawIndexed(void* a_ctx, std::uint32_t a_count, std::uint32_t a_start, std::int32_t a_base)
+		// a wound layer's draw, done with our pixel shader (a_issue makes the draw). False: not one, or it can't be
+		template <class F>
+		bool DrawWound(void* a_ctx, bool a_stereo, F&& a_issue)
 		{
 			if (g_woundBound && g_enabled.load(std::memory_order_relaxed) && g_curPS && g_curVS && !g_failed) {
 				VSInfo vi;
@@ -471,18 +545,29 @@ PSOut main(PSIn i)
 					if (!ps) ++g_nNoPS;
 					if (ps) {
 						++g_nSwapped;
-						EnsureCB(a_ctx);
+						EnsureCB(a_ctx, a_stereo);
 						SavedPS sv = SavePS(a_ctx);
 						oPSSetShader(a_ctx, ps, nullptr, 0);
 						if (g_cb) oPSSetCB(a_ctx, 13, 1, &g_cb);
-						CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
+						a_issue();
 						RestorePS(a_ctx, sv);
-						return;
+						return true;
 					}
 				}
 			}
+			return false;
+		}
+		void hkDrawIndexed(void* a_ctx, std::uint32_t a_count, std::uint32_t a_start, std::int32_t a_base)
+		{
+			if (DrawWound(a_ctx, false, [&] { CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed); })) return;
 			CutDraw::Issue(a_ctx, a_count, a_start, a_base, oDrawIndexed);
 			if (!g_woundBound && CutDraw::WallsDue(a_count, a_start)) DrawCutWalls(a_ctx, a_count);
+		}
+
+		void hkDrawIndexedInst(void* a_ctx, std::uint32_t a_count, std::uint32_t a_inst, std::uint32_t a_start, std::int32_t a_base, std::uint32_t a_first)
+		{
+			if (!DrawWound(a_ctx, a_inst == 2, [&] { oDrawIndexedInst(a_ctx, a_count, a_inst, a_start, a_base, a_first); }))
+				oDrawIndexedInst(a_ctx, a_count, a_inst, a_start, a_base, a_first);
 		}
 
 		void HookDeviceAndContext(void* a_dev, void* a_ctx)
@@ -491,6 +576,12 @@ PSOut main(PSIn i)
 			if (done || !a_dev || !a_ctx) return;
 			done = true;
 			g_device = a_dev;
+			g_context = a_ctx;
+			if (const auto* dll = reinterpret_cast<const std::uint8_t*>(REX::W32::GetModuleHandleA("d3d11.dll"))) {
+				g_d3dBase = reinterpret_cast<std::uintptr_t>(dll);
+				const auto* nt = dll + *reinterpret_cast<const std::int32_t*>(dll + 0x3C);
+				g_d3dEnd = g_d3dBase + *reinterpret_cast<const std::uint32_t*>(nt + 0x50);   // SizeOfImage
+			}
 			void** dv = VT(a_dev);
 			Patch(dv, 12, reinterpret_cast<void*>(&hkCreateVS), reinterpret_cast<void**>(&oCreateVS));
 			Patch(dv, 15, reinterpret_cast<void*>(&hkCreatePS), reinterpret_cast<void**>(&oCreatePS));
@@ -500,6 +591,9 @@ PSOut main(PSIn i)
 			Patch(cv, 11, reinterpret_cast<void*>(&hkVSSetShader), reinterpret_cast<void**>(&oVSSetShader));
 			Patch(cv, 12, reinterpret_cast<void*>(&hkDrawIndexed), reinterpret_cast<void**>(&oDrawIndexed));
 			Patch(cv, 16, reinterpret_cast<void*>(&hkPSSetCB), reinterpret_cast<void**>(&oPSSetCB));
+#ifdef RB_VR
+			Patch(cv, 20, reinterpret_cast<void*>(&hkDrawIndexedInst), reinterpret_cast<void**>(&oDrawIndexedInst));
+#endif
 			if (auto* dll = REX::W32::LoadLibraryA("d3dcompiler_47.dll"))
 				pCompile = reinterpret_cast<Compile_t>(REX::W32::GetProcAddress(dll, "D3DCompile"));
 			spdlog::info("wound shader: renderer hooked (compiler {})", pCompile ? "found" : "MISSING - wounds stay flat");
@@ -534,6 +628,8 @@ PSOut main(PSIn i)
 	{
 		g_camX.store(a_x); g_camY.store(a_y); g_camZ.store(a_z);
 	}
+
+	void SetEyeSource(EyeSource_t a_source) { g_eyes.store(a_source); }
 
 	void SetParams(float a_maxDepth, bool a_enabled)
 	{

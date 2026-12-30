@@ -6,8 +6,10 @@
 //    and its runs step down the skin.
 // 3. Runs are drawn with the engine's own skinned decals: each new stretch of run becomes one
 //    streak decal (Real Blood.esp RB_BloodRun_TS) made from the template, aimed along the run.
+#include "Compat.h"
 #include "Bodies.h"
 #include "BodyRuns.h"
+#include "Swing.h"
 #include "Gore.h"
 #include "PrecisionAPI.h"
 #include "WoundShader.h"
@@ -48,6 +50,7 @@ namespace RB::Bodies
 			bool          punchToFace = true;   // fist bruises always land on the face
 			float         maxHitGap = 2.5f;     // wound only if the hit is this close to the mesh
 			bool          splatPhysics = false; // stretch world splats by impact angle (needs real streak art)
+			bool          bodyRuns = true;      // wounds send runs of blood down the body (bEnableRuns is the switch for all of Real Blood)
 			bool          wallRuns = true;
 			bool          pools = true;
 			float         worldVolume = 1.0f;
@@ -63,6 +66,7 @@ namespace RB::Bodies
 			bool          readAhead = true;       // read the meshes of people in a fight near the player on a worker thread
 			bool          dumpSheets = false;     // debug: write each blood layer to a TGA every 15 s (slow)
 			bool          dumpGore = false;
+			bool          dumpSwings = false;     // debug: save what each swing's cut was worked out from
 			bool          voxelGore = false;      // voxel gore (Gore.h): bodies voxelised and cut on a worker thread
 			float         voxelCm = 0.5f;          // voxel size, cm
 			int           voxelBodies = 8;         // most bodies voxelised at once       // debug: write the first wounded body pieces + the real hit for the offline voxel gore tool
@@ -111,6 +115,15 @@ namespace RB::Bodies
 			bool          monsterBlood = true;    // insects bleed green, Dwarven machines black oil
 		} s;
 
+		// a wound, without its runs when those are switched off
+		template <class... A>
+		auto NewWound(A&&... a)
+		{
+			auto w = MakeWound(std::forward<A>(a)...);
+			if (!s.bodyRuns) w.runs.clear();
+			return w;
+		}
+
 		void LoadSettings()
 		{
 			std::ifstream f("Data/SKSE/Plugins/RealBlood.ini");
@@ -133,6 +146,7 @@ namespace RB::Bodies
 					else if (k == "bDebugLog") s.debug = std::stoi(v) != 0;
 					else if (k == "bPunchesHitFace") s.punchToFace = std::stoi(v) != 0;
 					else if (k == "bSplatPhysics") s.splatPhysics = std::stoi(v) != 0;
+					else if (k == "bBodyRuns") s.bodyRuns = std::stoi(v) != 0;
 					else if (k == "bWallRuns") s.wallRuns = std::stoi(v) != 0;
 					else if (k == "bPools") s.pools = std::stoi(v) != 0;
 					else if (k == "fWorldBloodVolume") s.worldVolume = std::stof(v);
@@ -142,6 +156,7 @@ namespace RB::Bodies
 					else if (k == "bBloodDropsOnPeople") s.drops = std::stoi(v) != 0;
 					else if (k == "bDrawDrops") s.drawDrops = std::stoi(v) != 0;
 					else if (k == "bDumpSheets") s.dumpSheets = std::stoi(v) != 0;
+					else if (k == "bDumpSwings") s.dumpSwings = std::stoi(v) != 0;
 					else if (k == "bDumpGore") s.dumpGore = std::stoi(v) != 0;
 					else if (k == "bVoxelGore") s.voxelGore = std::stoi(v) != 0;
 					else if (k == "fVoxelSizeCm") s.voxelCm = std::stof(v);
@@ -341,7 +356,7 @@ namespace RB::Bodies
 			std::vector<Mark>                         pending;  // cuts waiting for the sheet
 			struct CutLine { std::vector<RunPoint> pts; std::vector<float> w; bool open = false; std::size_t hit = 0; };   // open: the skin is really cut there; hit: the point that was struck
 			std::vector<CutLine>                      pendingCuts;   // whole cuts waiting for the sheet (one gash each)
-			struct Crater { std::int32_t tri; V3 bc; float r; };
+			struct Crater { std::int32_t tri; V3 bc; float r; bool spatter = true; };
 			std::vector<Crater>                       pendingCraters;
 			std::vector<Scars::Shape>                 pendingScars;      // healed scars waiting for the sheet
 			std::uint32_t                             scarsWanted = 0;   // how many of the person's scars the sheet has looked at once they are on
@@ -654,7 +669,7 @@ namespace RB::Bodies
 						if (triSets[ts].size() >= minIdx)
 							cands.push_back({ ts ? "mapped tris, partition weights" : "raw tris, partition weights", triSets[ts], pb, pw });
 			}
-			double      best = 1e30;
+			double      best = 1e30, otherErr = 1e30, globalErr = 1e30;   // (by the two ways to read a bone number)
 			std::size_t bi = 0;
 			for (std::size_t ci = 0; ci < cands.size(); ++ci) {
 				b.mesh.idx = cands[ci].tris;
@@ -683,8 +698,29 @@ namespace RB::Bodies
 				if (stumpPiece && edgesKept * 5 < edgesAll) rel = 1e30;   // nearly all collapsed: no way to tell
 				if (stumpPiece && rel < 1e29) rel *= 0.5;               // (and the rest bends a lot near the cut)
 				if (rel < best) { best = rel; bi = ci; }
+				if (std::string_view(cands[ci].name).find("local") != std::string_view::npos) otherErr = std::min(otherErr, rel);
+				else globalErr = std::min(globalErr, rel);
 			}
-			if (cands.empty() || best > 0.15) {
+			// The edges change with the pose too: a running wolf's by a quarter, with everything read right. Where the bone
+			// numbers can be read one way only (each partition's own list is the plain order), a bent pose is no reason to
+			// refuse it. Pieces with bones scaled apart from the rest (shrunk by a dismemberment mod, resized) keep the limit.
+			double most = 0.15;
+			{
+				bool one = !cands.empty();
+				for (std::uint32_t pi = 0; pi < sp->numPartitions && one; ++pi) {
+					auto& P = parts[pi];
+					one = P.bones && P.numBones == b.nBones;
+					for (std::uint32_t i = 0; i < P.numBones && one; ++i) one = P.bones[i] == i;
+				}
+				for (std::uint32_t v = 0; v < nv && one; ++v)
+					for (int k = 0; k < 4; ++k) one = one && (wVB[v][k] <= 0.f || idx[v][k] < b.nBones);
+				// or where the other way to read them fits far worse
+				one = one || (globalErr < 1e29 && otherErr < 1e29 && std::min(globalErr, otherErr) * 2.5 < std::max(globalErr, otherErr));
+				float lo = 1e30f, hi = 0.f;
+				for (std::uint32_t i = 0; i < b.nBones && i < b.M.size(); ++i) { lo = std::min(lo, b.M[i].scale); hi = std::max(hi, b.M[i].scale); }
+				if (one && lo > 0.f && hi < lo * 1.15f) most = 0.6;
+			}
+			if (cands.empty() || best > most) {
 				Dbg("body '{}': no reading of its skin data poses correctly (best {:.0f}%) - no runs on it", gname, best * 100.0);
 				// first vertices, for diagnosis
 				for (std::uint32_t v = 0; v < std::min<std::uint32_t>(nv, 3); ++v)
@@ -1010,7 +1046,7 @@ namespace RB::Bodies
 		void ConstructAlpha(RE::NiAlphaProperty* a)
 		{
 			using ctor_t = void* (*)(void*);
-			static REL::Relocation<ctor_t> niPropertyCtor{ REL::ID(70524) };
+			static REL::Relocation<ctor_t> niPropertyCtor{ Compat::At(70524, 0xCA6AD0) };
 			std::memset(static_cast<void*>(a), 0, 0x38);
 			niPropertyCtor(a);
 			*reinterpret_cast<std::uintptr_t*>(a) = RE::VTABLE_NiAlphaProperty[0].address();
@@ -1161,9 +1197,9 @@ namespace RB::Bodies
 			auto* obj = src->Clone();
 			auto* clone = obj ? obj->AsTriShape() : nullptr;
 			if (!clone || !wst) { sh.wnd.clear(); return; }
-			RE::NiPointer<RE::NiAVObject> keep(obj);
+			RE::NiPointer<RE::NiAVObject> keep(clone);
 			auto& crd = clone->GetGeometryRuntimeData();
-			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(crd.properties[RE::BSGeometry::States::kEffect].get());
+			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(crd));
 			if (!prop || prop == srcProp) { sh.wnd.clear(); return; }
 			auto* mat = RE::BSLightingShaderMaterialBase::CreateMaterial(RE::BSShaderMaterial::Feature::kDefault);
 			auto* ts = RE::BSShaderTextureSet::Create();
@@ -1198,7 +1234,7 @@ namespace RB::Bodies
 			if (m2->diffuseTexture.get() != wst) m2->diffuseTexture = RE::NiPointer<RE::NiSourceTexture>(wst);
 			auto* ap = static_cast<RE::NiAlphaProperty*>(RE::malloc(0x38));
 			ConstructAlpha(ap);
-			crd.properties[RE::BSGeometry::States::kProperty] = RE::NiPointer<RE::NiProperty>(ap);
+			Compat::SetAlphaProp(crd, ap);
 			clone->name = RE::BSFixedString("RealBlood Wound");
 			parent->AttachChild(clone, true);
 			RE::NiUpdateData ud{};
@@ -1215,7 +1251,7 @@ namespace RB::Bodies
 		{
 			auto* sh = b.sheet.get();
 			if (!sh || sh->wover || sh->woundTried || sh->wnd.empty() || sh->wx1 < sh->wx0 || !b.geom) return;
-			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(b.geom->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
+			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(b.geom->GetGeometryRuntimeData()));
 			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
 			if (!srcProp || !srcMat) { sh->woundTried = true; return; }
 			CreateWoundLayer(b, *sh, srcProp, srcMat);
@@ -1266,7 +1302,7 @@ namespace RB::Bodies
 				return false;
 			}
 			auto& srd = src->GetGeometryRuntimeData();
-			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(srd.properties[RE::BSGeometry::States::kEffect].get());
+			auto* srcProp = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(srd));
 			auto* srcMat = srcProp ? static_cast<RE::BSLightingShaderMaterialBase*>(srcProp->material) : nullptr;
 			if (!srcProp || !srcMat)
 				return false;
@@ -1326,9 +1362,9 @@ namespace RB::Bodies
 				Dbg("sheet: could not copy '{}'", src->name.c_str());
 				return false;
 			}
-			RE::NiPointer<RE::NiAVObject> keep(cloneObj);
+			RE::NiPointer<RE::NiAVObject> keep(clone);
 			auto& crd = clone->GetGeometryRuntimeData();
-			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(crd.properties[RE::BSGeometry::States::kEffect].get());
+			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(crd));
 			if (!prop || prop == srcProp) {
 				Dbg("sheet: the copy of '{}' shares its shader - not touching it", src->name.c_str());
 				return false;
@@ -1388,7 +1424,7 @@ namespace RB::Bodies
 			// 4) see-through where the mask is clear
 			auto* ap = static_cast<RE::NiAlphaProperty*>(RE::malloc(0x38));
 			ConstructAlpha(ap);
-			crd.properties[RE::BSGeometry::States::kProperty] = RE::NiPointer<RE::NiProperty>(ap);
+			Compat::SetAlphaProp(crd, ap);
 			clone->name = RE::BSFixedString("RealBlood Sheet");
 			parent->AttachChild(clone, true);
 			RE::NiUpdateData ud{};
@@ -1481,10 +1517,10 @@ namespace RB::Bodies
 		}
 
 		// an arrow / bolt / stab hole: a round crater with a blood ring
-		void PaintCrater(Body& b, std::int32_t tri, const V3& bc, float radiusUnits)
+		void PaintCrater(Body& b, std::int32_t tri, const V3& bc, float radiusUnits, bool spatter = true)
 		{
 			auto* sh = b.sheet.get();
-			if (!sh) { b.pendingCraters.push_back({ tri, bc, radiusUnits }); b.wantSheet = true; return; }
+			if (!sh) { b.pendingCraters.push_back({ tri, bc, radiusUnits, spatter }); b.wantSheet = true; return; }
 			const float k = UnitsPerUV(b, tri);
 			if (k <= 0.f) return;
 			const auto uv = UVAt(b, tri, bc);
@@ -1511,6 +1547,7 @@ namespace RB::Bodies
 				}
 			sh->dx0 = std::min(sh->dx0, x0); sh->dy0 = std::min(sh->dy0, y0);
 			sh->dx1 = std::max(sh->dx1, x1); sh->dy1 = std::max(sh->dy1, y1);
+			if (!spatter) return;
 			// spatter thrown around the hole
 			const int nsp = 10 + int(b.rng() * 14);
 			for (int i = 0; i < nsp; ++i) {
@@ -1890,18 +1927,18 @@ namespace RB::Bodies
 				return;
 			bool changed = d.unk98 != a.unk98;
 			for (std::int32_t i = 0; i < a.numPartitions; ++i)
-				changed |= d.partitions[i].editorVisible != a.partitions[i].editorVisible || d.partitions[i].startNetBoneSet != a.partitions[i].startNetBoneSet;
+				changed |= Compat::PartVisible(d.partitions[i]) != Compat::PartVisible(a.partitions[i]) || d.partitions[i].startNetBoneSet != a.partitions[i].startNetBoneSet;
 			if (!changed)
 				return;
 			if (!sh->partLogged) {
 				sh->partLogged = true;
 				std::string st;
 				for (std::int32_t i = 0; i < a.numPartitions; ++i)
-					st += fmt::format(" {}:{}->{}", a.partitions[i].slot, int(d.partitions[i].editorVisible), int(a.partitions[i].editorVisible));
+					st += fmt::format(" {}:{}->{}", a.partitions[i].slot, int(Compat::PartVisible(d.partitions[i])), int(Compat::PartVisible(a.partitions[i])));
 				Dbg("sheet '{}': body-part switches copied from the original:{} (flag {}->{})", b.geom->name.c_str(), st, int(d.unk98), int(a.unk98));
 			}
 			for (std::int32_t i = 0; i < a.numPartitions; ++i) {
-				d.partitions[i].editorVisible = a.partitions[i].editorVisible;
+				Compat::PartVisible(d.partitions[i]) = Compat::PartVisible(a.partitions[i]);
 				d.partitions[i].startNetBoneSet = a.partitions[i].startNetBoneSet;
 			}
 			d.unk98 = a.unk98;
@@ -1973,7 +2010,7 @@ namespace RB::Bodies
 			auto* sh = b.sheet.get();
 			if (!sh || (sh->dx1 < sh->dx0 && sh->wx1 < sh->wx0))
 				return;
-			auto* rd = RE::BSGraphics::Renderer::GetRendererData();
+			auto* rd = Compat::RendererData();
 			auto* ctx = rd ? rd->context : nullptr;
 			if (!ctx)
 				return;
@@ -2340,10 +2377,10 @@ namespace RB::Bodies
 			if (!pc) return;
 			const V3 pp = P3(pc->GetPosition());
 			std::vector<RE::Actor*> actors;
-			if (pc->IsInCombat()) actors.push_back(pc);
+			if (Compat::InCombat(pc)) actors.push_back(pc);
 			if (auto* pl = RE::ProcessLists::GetSingleton())
 				for (auto& h : pl->highActorHandles)
-					if (auto a = h.get(); a && !a->IsDead() && a->IsInCombat() && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f)
+					if (auto a = h.get(); a && !a->IsDead() && Compat::InCombat(a.get()) && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f)
 						actors.push_back(a.get());
 			int added = 0;
 			std::unordered_set<const void*> seen;   // meshes in this fight, each counted once
@@ -2565,8 +2602,12 @@ namespace RB::Bodies
 				const int feat = FeatureOf(t);
 				if (feat == 6 || feat == 16 || feat < 0)
 					return RE::BSVisit::BSVisitControl::kContinue;
-				for (RE::NiAVObject* o = t; o; o = o->parent)
+				for (RE::NiAVObject* o = t; o; o = o->parent) {
 					if (o->GetFlags().any(RE::NiAVObject::Flag::kHidden) || o->GetAppCulled()) return RE::BSVisit::BSVisitControl::kContinue;
+					// (a bow is skinned too: what is held or carried is no part of the body)
+					const std::string_view on = o != t && o->name.c_str() ? o->name.c_str() : "";
+					if (on == "WEAPON" || on == "SHIELD" || on == "QUIVER" || on.starts_with("Weapon")) return RE::BSVisit::BSVisitControl::kContinue;
+				}
 				out.push_back({ RE::NiPointer<RE::BSTriShape>(t), feat });
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
@@ -2638,7 +2679,7 @@ namespace RB::Bodies
 			const auto& dc = kLook[a_kind].drop;
 			const RE::NiColorA col = a_kind == kRed ? RE::NiColorA{ s.dropR * k, s.dropG * k, s.dropB * k, 1.f } : RE::NiColorA{ dc[0] * k, dc[1] * k, dc[2] * k, 1.f };
 			RE::BSVisit::TraverseScenegraphGeometries(a_obj, [&](RE::BSGeometry* g) {
-				auto* esp = g ? netimmerse_cast<RE::BSEffectShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
+				auto* esp = g ? netimmerse_cast<RE::BSEffectShaderProperty*>(Compat::ShaderProp(g->GetGeometryRuntimeData())) : nullptr;
 				auto* mat = esp ? static_cast<RE::BSEffectShaderMaterial*>(esp->material) : nullptr;
 				if (mat) {
 					mat->baseColor = col;
@@ -3006,7 +3047,7 @@ namespace RB::Bodies
 			RE::bhkPickData pick;
 			pick.rayInput.from = RE::hkVector4(a.x * sc, a.y * sc, a.z * sc, 0.f);
 			pick.rayInput.to = RE::hkVector4(e.x * sc, e.y * sc, e.z * sc, 0.f);
-			pick.rayInput.filterInfo = (RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup() << 16) | std::uint32_t(RE::COL_LAYER::kLOS);
+			Compat::SetFilter(pick.rayInput.filterInfo, (RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup() << 16) | std::uint32_t(RE::COL_LAYER::kLOS));
 			{
 				RE::BSReadLockGuard lock(world->worldLock);
 				world->PickObject(pick);
@@ -3335,6 +3376,7 @@ namespace RB::Bodies
 		// one swing, one slash: the last cut on each person (world segment), so the extra hits one swing sends
 		// (Precision's contacts frame by frame, the game's several decals per hit, the hit-event fallback) join it
 		// instead of each painting its own cut beside it (they read as several dark parallel streaks)
+		const std::vector<V3>* g_cutLine = nullptr;   // VR: the way the blade went, for the cut being made (else it is walked along its axis)
 		struct LastCut { float t; V3 a, b; };
 		std::unordered_map<const void*, LastCut> g_lastCut;
 		float SegDist(const V3& p, const V3& a, const V3& b)
@@ -3419,7 +3461,7 @@ namespace RB::Bodies
 			g_lastWound = o;
 			g_lastWoundTime = g_time;
 			NoteWound(tri, o);
-			b.wounds.push_back(MakeWound(bt, bb, size, heavy, b.rng));
+			b.wounds.push_back(NewWound(bt, bb, size, heavy, b.rng));
 			// Sanguine Symphony blade cuts: the cut is a line down the middle of the decal along its
 			// height axis (column 1), over about 27% of the height each way. Runs leave from that line.
 			if (a_cut) {
@@ -3429,11 +3471,30 @@ namespace RB::Bodies
 				// a back or an arm (a straight line leaves a curved body and used to be dropped altogether)
 				{
 					const float half = 0.27f * H;
-					const int   steps = 8;
+					const int   steps = std::clamp(int(half / 1.2f), 8, 28);
 					std::vector<RunPoint> pts[2];
 					// a real swing is not a ruler line: the whole cut bends a little one way (an arc), with a slight wobble
-					const float bend = (b.rng() < 0.5f ? -1.f : 1.f) * (0.015f + b.rng() * 0.025f);   // radians per step
-					for (int side = 0; side < 2; ++side) {
+					const float bend = (b.rng() < 0.5f ? -1.f : 1.f) * (0.015f + b.rng() * 0.025f) * 8.f / float(steps);   // radians per step
+					if (g_cutLine) {
+						// the blade's own way, laid on this piece both ways from the hit; it ends where the piece does
+						const auto& L = *g_cutLine;
+						const V3    at = b.mesh.Point(bt, bb);
+						std::size_t m = 0;
+						for (std::size_t i = 1; i < L.size(); ++i) if (len(L[i] - at) < len(L[m] - at)) m = i;
+						for (int side = 0; side < 2; ++side) {
+							V3 last = at;
+							for (std::size_t k = 1; side ? k <= m : m + k < L.size(); ++k) {
+								std::int32_t ti; V3 bi;
+								const float  g2 = NearestNear(b, side ? L[m - k] : L[m + k], 4.f, ti, bi);
+								if (ti < 0 || g2 > 4.f) { if (len((side ? L[m - k] : L[m + k]) - last) > 6.f) break; else continue; }
+								const V3 q = b.mesh.Point(ti, bi);
+								if (len(q - last) < 0.3f) continue;
+								last = q;
+								pts[side].push_back(RunPoint{ ti, bi, 1.f, 0.f });
+							}
+						}
+					}
+					for (int side = 0; side < 2 && !g_cutLine; ++side) {
 						V3 p = b.mesh.Point(bt, bb);
 						std::int32_t pt = bt;
 						V3 head = axis;
@@ -3789,10 +3850,10 @@ namespace RB::Bodies
 					auto& rd = t->GetGeometryRuntimeData();
 					if (rd.skinInstance) return RE::BSVisit::BSVisitControl::kContinue;
 					if (len(P3(t->worldBound.center) - at) > t->worldBound.radius + reach) return RE::BSVisit::BSVisitControl::kContinue;
-					auto* p = netimmerse_cast<RE::BSLightingShaderProperty*>(rd.properties[RE::BSGeometry::States::kEffect].get());
+					auto* p = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(rd));
 					using F = RE::BSShaderProperty::EShaderPropertyFlag;
 					if (!p || p->flags.any(F::kDecal, F::kDynamicDecal)) return RE::BSVisit::BSVisitControl::kContinue;
-					auto* al = netimmerse_cast<RE::NiAlphaProperty*>(rd.properties[RE::BSGeometry::States::kProperty].get());
+					auto* al = Compat::AlphaProp(rd);
 					if (al && (al->alphaFlags & 1)) return RE::BSVisit::BSVisitControl::kContinue;
 					on.push_back(t);
 					return on.size() < 8 ? RE::BSVisit::BSVisitControl::kContinue : RE::BSVisit::BSVisitControl::kStop;
@@ -4065,7 +4126,7 @@ namespace RB::Bodies
 			RE::bhkPickData pick;
 			pick.rayInput.from = RE::hkVector4(a.x * sc, a.y * sc, a.z * sc, 0.f);
 			pick.rayInput.to = RE::hkVector4(e.x * sc, e.y * sc, e.z * sc, 0.f);
-			pick.rayInput.filterInfo = (RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup() << 16) | std::uint32_t(RE::COL_LAYER::kLOS);
+			Compat::SetFilter(pick.rayInput.filterInfo, (RE::bhkCollisionFilter::GetSingleton()->GetNewSystemGroup() << 16) | std::uint32_t(RE::COL_LAYER::kLOS));
 			{
 				RE::BSReadLockGuard lock(world->worldLock);
 				world->PickObject(pick);
@@ -4451,7 +4512,7 @@ namespace RB::Bodies
 		// eyes, brows, mouths and hair are not cut
 		bool IsSkinPiece(RE::BSGeometry* g)
 		{
-			auto* lsp = g ? netimmerse_cast<RE::BSLightingShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get()) : nullptr;
+			auto* lsp = g ? netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(g->GetGeometryRuntimeData())) : nullptr;
 			auto* mat = lsp ? static_cast<RE::BSLightingShaderMaterialBase*>(lsp->material) : nullptr;
 			const char* d = mat && mat->textureSet ? mat->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
 			if (!d) return false;
@@ -4571,7 +4632,8 @@ namespace RB::Bodies
 		void DumpGore(Body& b, std::int32_t tri, const V3& bc, const V3& pos, const V3& vel, const V3& n, bool heavy, bool blade, const char* why);
 		void ProfMark(const char* a_section);   // the frame profiler (defined with it, below)
 		void SendGore(Body& b, std::int32_t tri, const V3& bc, const V3& pos, const V3& vel, const V3& n, bool heavy, bool blade, RE::Actor* victim);
-		bool BladeWound(RE::Actor* victim, const V3& pos, const V3& vel, bool heavy, bool blade, float maxDist, const char* why)
+		float StabRadius(const Swing::Cut& c) { return std::clamp(1.2f + 0.05f * c.depth, 1.2f, 2.f); }
+		bool BladeWound(RE::Actor* victim, const V3& pos, const V3& vel, bool heavy, bool blade, float maxDist, const char* why, const Swing::Cut* cut = nullptr)
 		{
 			auto* root = victim ? victim->Get3D(false) : nullptr;
 			if (!root) return false;
@@ -4598,8 +4660,14 @@ namespace RB::Bodies
 			if (len(sweep) < 1e-3f) sweep = cross(n, V3{ 0, 0, 1 });
 			if (len(sweep) < 1e-3f) sweep = V3{ 1, 0, 0 };
 			sweep = norm(sweep);
-			const float width = heavy ? 28.f : 20.f;
-			const float H = blade ? width * 2.f : width;
+			// (a cut measured from the swing: the deeper the blade went, the wider it opens)
+			const float width = cut && blade ? std::clamp(11.f + 0.75f * cut->depth, 11.f, 26.f) * (heavy ? 1.3f : 1.f) : heavy ? 28.f : 20.f;
+			float H = blade ? width * 2.f : width;
+			if (cut && blade) {
+				// the cut's own direction and length, laid on the skin here
+				if (const V3 a = cut->axis - n * dot(cut->axis, n); len(a) > 0.1f) sweep = norm(a);
+				H = cut->length / 0.54f;
+			}
 			const float up = q.z - P3(victim->GetPosition()).z;
 			Dbg("{}: wound on '{}' at bone '{}' ({:.0f} up from the feet, {:.1f} units from the contact)", why, piece->name.c_str(), BoneAt(*b, tri), up, dist);
 			if (s.dumpGore) DumpGore(*b, tri, bc, q, vel, n, heavy, blade, why);
@@ -4625,13 +4693,28 @@ namespace RB::Bodies
 				if (auto it = g_bodies.find(piece); it != g_bodies.end())
 					NoteTaken(victim, *it->second, tri, bc, sweep, hole ? RealBloodAPI::kHole : blade ? RealBloodAPI::kCut : RealBloodAPI::kSplit,
 						hole ? 0.f : blade ? 0.42f * H : 3.f, hole ? 1.5f : blade ? (heavy ? 0.62f : 0.5f) : 0.7f);
+				// a stab is a hole as well as a slit
+				if (cut && blade && cut->kind == Swing::Kind::kStab)
+					if (auto it = g_bodies.find(piece); it != g_bodies.end()) PaintCrater(*it->second, tri, bc, StabRadius(*cut));
 			}
 			return made;
 		}
 
 		// ---- where every attacker's blade has been over the last half second (grip and tip, world space)
-		struct BladeSample { float t; V3 grip, tip; };
+		using BladeSample = Swing::Sample;
+		constexpr float kBladeMemory = Compat::kVR ? 1.2f : 0.6f;   // seconds
+		constexpr float kSwingWait = 0.45f;                         // VR: the longest a cut waits for the blade to leave
 		std::unordered_map<std::uint32_t, std::deque<BladeSample>> g_bladeHist;
+		std::unordered_map<std::uint32_t, std::deque<BladeSample>> g_bladeHistLeft;   // VR: the left hand's weapon
+		// VR: where each person's bones were
+		constexpr const char* kFollowBones[] = { "NPC Pelvis [Pelv]", "NPC Spine [Spn0]", "NPC Spine1 [Spn1]", "NPC Spine2 [Spn2]", "NPC Neck [Neck]", "NPC Head [Head]",
+			"NPC L UpperArm [LUar]", "NPC R UpperArm [RUar]", "NPC L Forearm [LLar]", "NPC R Forearm [RLar]", "NPC L Hand [LHnd]", "NPC R Hand [RHnd]",
+			"NPC L Thigh [LThg]", "NPC R Thigh [RThg]", "NPC L Calf [LClf]", "NPC R Calf [RClf]", "NPC L Foot [Lft ]", "NPC R Foot [Rft ]" };
+		constexpr std::size_t kFollow = std::size(kFollowBones);
+		struct WhereSample { float t; std::array<Swing::Place, kFollow> at; };
+		struct WhereNodes { RE::NiPointer<RE::NiAVObject> root; std::array<RE::NiPointer<RE::NiAVObject>, kFollow> node; bool any = false; };
+		std::unordered_map<std::uint32_t, std::deque<WhereSample>> g_whereHist;
+		std::unordered_map<std::uint32_t, WhereNodes>              g_whereNodes;
 
 		// ---- debug dump for the offline voxel gore tool (tools/gore_offline): one wounded body piece in its
 		// rest (bind) pose with its bones, the hit, and the blade's last half second, all in rest space
@@ -4844,21 +4927,61 @@ namespace RB::Bodies
 			Gore::OnHit(key, std::move(mesh), std::move(h));
 		}
 
-		bool BladeNow(RE::Actor* att, V3& grip, V3& tip, bool a_thirdPerson = false)
+		bool BladeNow(RE::Actor* att, V3& grip, V3& tip, bool a_thirdPerson = false, const char* a_node = "WEAPON", V3* a_edge = nullptr, const RE::TESObjectWEAP* a_weapon = nullptr)
 		{
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			auto* cam = RE::PlayerCamera::GetSingleton();
-			const bool fp = !a_thirdPerson && att == pc && cam && cam->IsInFirstPerson();
+			const bool fp = !a_thirdPerson && att == pc && Compat::FirstPerson(cam);
 			auto* r3 = fp ? pc->Get3D(true) : att->Get3D(false);
-			auto* node = r3 ? r3->GetObjectByName(RE::BSFixedString("WEAPON")) : nullptr;
-			if (!node || node->worldBound.radius < 6.f) return false;
+			auto* node = r3 ? r3->GetObjectByName(RE::BSFixedString(a_node)) : nullptr;
+			if (!node) return false;
+			if (Compat::kVR && a_weapon) {
+				// the weapon's own size, from its record: its mesh runs up y from the hand. The bounding sphere used below
+				// puts the point some units short, and stabs with it
+				const auto& lo = a_weapon->boundData.boundMin;
+				const auto& hi = a_weapon->boundData.boundMax;
+				const auto& R = node->world.rotate.entry;
+				const V3    y{ R[0][1], R[1][1], R[2][1] }, c = P3(node->worldBound.center) - P3(node->world.translate);
+				const bool  known = hi.y >= 8 && hi.y > -lo.y && hi.y - lo.y >= hi.x - lo.x && hi.y - lo.y >= hi.z - lo.z;
+				const bool  agrees = node->worldBound.radius < 6.f || len(c) < 2.f || dot(norm(c), y) > 0.9f;
+				static std::unordered_set<RE::FormID> told;
+				if (told.size() < 64 && told.insert(a_weapon->GetFormID()).second)
+					Dbg("blade: {:08X} '{}' is {} long by its record, {:.0f} by its sphere (radius {:.0f}), scale {:.2f}{}", a_weapon->GetFormID(), a_weapon->GetName(), int(hi.y),
+						len(c) + node->worldBound.radius * 0.9f, node->worldBound.radius, node->world.scale, known && agrees ? "" : " - sphere used");
+				if (known && agrees) {
+					grip = P3(node->world.translate);
+					tip = grip + y * (float(hi.y) * node->world.scale);
+					if (a_edge) *a_edge = { R[0][0], R[1][0], R[2][0] };
+					return true;
+				}
+			}
+			if (node->worldBound.radius < 6.f) return false;
 			grip = P3(node->world.translate);
 			const V3 c = P3(node->worldBound.center);
 			V3 axis = c - grip;
 			if (len(axis) < 2.f) return false;
 			const float reach = len(axis) + node->worldBound.radius * 0.9f;
 			tip = grip + norm(axis) * reach;
+			// (weapon meshes run along their y axis and are wide along x)
+			const auto& R = node->world.rotate.entry;
+			if (a_edge) *a_edge = { R[0][0], R[1][0], R[2][0] };
 			return true;
+		}
+
+		// VR: with VRIK the player's drawn weapon hangs on the third-person body, and it is not always where the first-person
+		// one is (which mods hold in place while it is stuck in someone: 9 units off). Cuts are found with the first-person one,
+		// which is what the game hits with; the drawn one says where a stab's hole goes, and stands in when the first misses.
+		constexpr std::uint32_t kDrawnBlade = 0xFF000000u;
+		bool DrawnThirdPerson(RE::Actor* a)
+		{
+			static const bool vrik = REX::W32::GetModuleHandleA("vrik.dll") != nullptr;
+			return Compat::kVR && vrik && a == RE::PlayerCharacter::GetSingleton();
+		}
+		void KeepBlade(std::unordered_map<std::uint32_t, std::deque<BladeSample>>& a_map, std::uint32_t a_id, const BladeSample& x)
+		{
+			auto& H = a_map[a_id];
+			H.push_back(x);
+			while (!H.empty() && g_time - H.front().t > kBladeMemory) H.pop_front();
 		}
 
 		void RecordBlades()
@@ -4871,24 +4994,345 @@ namespace RB::Bodies
 				for (auto& h : pl->highActorHandles)
 					if (auto a = h.get(); a && a->Get3D(false) && len(P3(a->GetPosition()) - pp) < 3000.f) actors.push_back(a.get());
 			for (auto* a : actors) {
+				if constexpr (Compat::kVR) {
+					if (auto* r3 = a->Get3D(false); r3 && len(P3(a->GetPosition()) - pp) < 1000.f) {
+						auto& N = g_whereNodes[a->GetFormID()];
+						if (N.root.get() != r3) {
+							N = {};
+							N.root.reset(r3);
+							for (std::size_t i = 0; i < kFollow; ++i) {
+								N.node[i].reset(r3->GetObjectByName(RE::BSFixedString(kFollowBones[i])));
+								N.any = N.any || N.node[i];
+							}
+							if (!N.any) {
+								// an animal: its bones have other names, but the same words in them
+								std::size_t n = 0;
+								const auto  look = [&](auto&& self, RE::NiAVObject* o, int depth) -> void {
+									auto* node = o ? o->AsNode() : nullptr;
+									if (!node || depth > 24 || n >= kFollow) return;
+									const char* nm = node->name.c_str() ? node->name.c_str() : "";
+									for (auto* w : { "spine", "pelvis", "neck", "head", "thigh", "calf", "upperarm", "forearm", "ribcage", "tail" })
+										if (HasText(nm, w)) { N.node[n++].reset(node); break; }
+									for (auto& c : node->GetChildren()) self(self, c.get(), depth + 1);
+								};
+								look(look, r3, 0);
+								Dbg("follow: {} bones of {}", n, a->GetName());
+								if (!n) N.node[0].reset(r3);   // (none known: as one piece)
+							}
+						}
+						WhereSample w{ g_time, {} };
+						for (std::size_t i = 0; i < kFollow; ++i)
+							if (auto* n = N.node[i].get()) {
+								const auto& R = n->world.rotate.entry;
+								w.at[i] = { { R[0][0], R[1][0], R[2][0] }, { R[0][1], R[1][1], R[2][1] }, { R[0][2], R[1][2], R[2][2] }, P3(n->world.translate), true };
+							}
+						auto& W = g_whereHist[a->GetFormID()];
+						W.push_back(w);
+						while (!W.empty() && g_time - W.front().t > kBladeMemory) W.pop_front();
+					} else {
+						g_whereHist.erase(a->GetFormID());
+						g_whereNodes.erase(a->GetFormID());
+					}
+					auto* leftEq = a->GetEquippedObject(true);
+					auto* lw = leftEq ? leftEq->As<RE::TESObjectWEAP>() : nullptr;
+					V3 lg, lt, le;
+					if (a->AsActorState()->IsWeaponDrawn() && lw && lw->IsMelee() && lw->GetWeaponType() != RE::WEAPON_TYPE::kHandToHandMelee &&
+						lw->GetWeaponType() < RE::WEAPON_TYPE::kTwoHandSword && BladeNow(a, lg, lt, false, "SHIELD", &le, lw)) {
+						const BladeSample first{ g_time, lg, lt, le };
+						if (DrawnThirdPerson(a) && BladeNow(a, lg, lt, true, "SHIELD", &le, lw)) {
+							KeepBlade(g_bladeHistLeft, kDrawnBlade | a->GetFormID(), { g_time, lg, lt, le });
+						}
+						KeepBlade(g_bladeHistLeft, a->GetFormID(), first);
+					} else {
+						g_bladeHistLeft.erase(a->GetFormID());
+						g_bladeHistLeft.erase(kDrawnBlade | a->GetFormID());
+					}
+				}
 				auto* eq = a->GetEquippedObject(false);
 				auto* w = eq ? eq->As<RE::TESObjectWEAP>() : nullptr;
 				if (!a->AsActorState()->IsWeaponDrawn() || !w || !w->IsMelee() || w->GetWeaponType() == RE::WEAPON_TYPE::kHandToHandMelee) { g_bladeHist.erase(a->GetFormID()); g_bladeHist.erase(0xFF000000u | a->GetFormID()); continue; }
-				V3 grip, tip;
-				if (!BladeNow(a, grip, tip)) continue;
+				V3 grip, tip, edge;
+				if (!BladeNow(a, grip, tip, false, "WEAPON", &edge, w)) continue;
+				if (DrawnThirdPerson(a)) {
+					const BladeSample first{ g_time, grip, tip, edge };
+					if (BladeNow(a, grip, tip, true, "WEAPON", &edge, w)) KeepBlade(g_bladeHist, kDrawnBlade | a->GetFormID(), { g_time, grip, tip, edge });
+					KeepBlade(g_bladeHist, a->GetFormID(), first);
+					continue;
+				}
 				auto& H = g_bladeHist[a->GetFormID()];
-				H.push_back({ g_time, grip, tip });
-				while (!H.empty() && g_time - H.front().t > 0.6f) H.pop_front();
+				H.push_back({ g_time, grip, tip, edge });
+				while (!H.empty() && g_time - H.front().t > kBladeMemory) H.pop_front();
 				// the player in first person: also the third-person body's blade (it still animates, and may be the
 				// one hits are found with); whichever passed nearer a hit is the one the gore uses
 				if (a == pc)
-					if (auto* cam = RE::PlayerCamera::GetSingleton(); cam && cam->IsInFirstPerson() && BladeNow(a, grip, tip, true)) {
+					if (Compat::FirstPerson(RE::PlayerCamera::GetSingleton()) && BladeNow(a, grip, tip, true)) {
 						auto& H3 = g_bladeHist[0xFF000000u | a->GetFormID()];
 						H3.push_back({ g_time, grip, tip });
-						while (!H3.empty() && g_time - H3.front().t > 0.6f) H3.pop_front();
+						while (!H3.empty() && g_time - H3.front().t > kBladeMemory) H3.pop_front();
 					}
 			}
 			if (g_bladeHist.size() > 64) g_bladeHist.clear();
+			if (g_bladeHistLeft.size() > 64) g_bladeHistLeft.clear();
+			if (g_whereHist.size() > 128) { g_whereHist.clear(); g_whereNodes.clear(); }
+		}
+
+		constexpr float kLongestCut = 70.f;   // units: a metre
+
+		// VR: is the blade that hit them still going through them? (cheap: against the bones, not the skin)
+		bool StillCutting(RE::Actor* att, RE::Actor* vic, float t0)
+		{
+			const auto w = g_whereHist.find(vic->GetFormID());
+			if (w == g_whereHist.end() || w->second.empty()) return false;
+			for (auto* map : { &g_bladeHist, &g_bladeHistLeft }) {
+				const auto it = map->find(att->GetFormID());
+				if (it == map->end() || it->second.size() < 2) continue;
+				const auto& H = it->second;
+				const auto gap = [&](const Swing::Sample& x) {
+					const WhereSample* b = &w->second.front();
+					for (auto& q : w->second) if (std::fabs(q.t - x.t) < std::fabs(b->t - x.t)) b = &q;
+					float d = 1e30f;
+					for (auto& q : b->at) if (q.ok) d = std::min(d, len(Swing::OnBlade(x.grip, x.tip, q.p) - q.p));
+					return d;
+				};
+				const Swing::Sample* hit = &H.front();
+				for (auto& x : H) if (std::fabs(x.t - t0) < std::fabs(hit->t - t0)) hit = &x;
+				const auto &A = H[H.size() - 2], &B = H.back();
+				const float speed = len(B.tip - A.tip) / std::max(1e-3f, B.t - A.t);
+				if (gap(*hit) >= 22.f || gap(B) >= 18.f) continue;
+				if (speed <= 60.f) continue;
+				// (a stab's hole comes at once, and follows the blade while it is in: FollowStabs)
+				if (!Swing::Stuck(std::vector<Swing::Sample>(H.begin(), H.end()), t0)) return true;
+			}
+			return false;
+		}
+
+		// debug: what a swing was worked out from, for tests/replay.cpp (the last 24)
+		void SwingDump(const std::vector<Swing::Sample>& path, const std::deque<Swing::Sample>& raw, const std::vector<Swing::Tri>& skin, float t0, int hand, const std::vector<Swing::Sample>& other)
+		{
+			static std::uint32_t n = 0;
+			auto dir = SKSE::log::log_directory();
+			if (!dir) return;
+			std::vector<Swing::Sample> r(raw.begin(), raw.end());
+			std::thread([file = *dir / fmt::format("RealBlood_swing{:02}.bin", n++ % 24), path, r = std::move(r), skin, t0, now = g_time, hand, other] {
+				std::ofstream f(file, std::ios::binary);
+				const std::uint32_t head[]{ 0x31575352u, std::uint32_t(hand), std::uint32_t(path.size()), std::uint32_t(r.size()), std::uint32_t(skin.size()) };
+				const float         times[]{ t0, now };
+				f.write(reinterpret_cast<const char*>(head), sizeof(head));
+				f.write(reinterpret_cast<const char*>(times), sizeof(times));
+				f.write(reinterpret_cast<const char*>(path.data()), std::streamsize(path.size() * sizeof(path[0])));
+				f.write(reinterpret_cast<const char*>(r.data()), std::streamsize(r.size() * sizeof(r[0])));
+				f.write(reinterpret_cast<const char*>(skin.data()), std::streamsize(skin.size() * sizeof(skin[0])));
+				// (since the drawn blade is read: the player's drawn blade, moved along like the path)
+				const std::uint32_t more = std::uint32_t(other.size());
+				f.write(reinterpret_cast<const char*>(&more), sizeof(more));
+				f.write(reinterpret_cast<const char*>(other.data()), std::streamsize(other.size() * sizeof(other[0])));
+			}).detach();
+			Dbg("swing: saved as RealBlood_swing{:02}.bin", (n - 1) % 24);
+		}
+
+		// VR: the cuts themselves - where the attacker's blade went through the victim's skin (Swing.h), one for each part of
+		// the body. The person may have moved since the hit, and their skin is known only as it is now: the blade's path is
+		// moved along with them. A blade that stays in the body, or is reported twice, cuts once.
+		enum class SwingResult { kNone, kSame, kCut };
+		std::unordered_map<std::uint64_t, float> g_swingEnd[2];   // by attacker and victim, for each hand: when the blade last left
+		SwingResult SwingCuts(RE::Actor* att, RE::Actor* vic, float t0, bool heavy, std::vector<Swing::Cut>& cuts)
+		{
+			auto* root = vic->Get3D(false);
+			if (!root) return SwingResult::kNone;
+			const auto where = g_whereHist.find(vic->GetFormID());
+			const auto at = [&](float t) -> const WhereSample* {
+				if (where == g_whereHist.end() || where->second.empty()) return nullptr;
+				const WhereSample* s0 = &where->second.front();
+				for (auto& x : where->second) if (std::fabs(x.t - t) < std::fabs(s0->t - t)) s0 = &x;
+				return s0;
+			};
+			const auto* now = at(g_time);
+			const auto follow = [&](const Swing::Sample& x) {
+				const auto* then = at(x.t);
+				return then && now ? Swing::Follow(x, then->at, now->at) : x;
+			};
+			const std::uint64_t key = (std::uint64_t(att->GetFormID()) << 32) | vic->GetFormID();
+			std::vector<Swing::Tri> skin;
+			std::vector<Swing::Sample> near_[2];
+			int   hand = 0;
+			bool  same = false;
+			float bestGap = 1e30f;
+			for (int h = 0; h < 2; ++h) {
+				auto& map = h ? g_bladeHistLeft : g_bladeHist;
+				auto it = map.find(att->GetFormID());
+				if (it == map.end() || it->second.size() < 2) continue;
+				const float from = t0 - kSwingWait;
+				float       ended = -1e30f;
+				if (auto e = g_swingEnd[h].find(key); e != g_swingEnd[h].end() && e->second <= g_time) ended = e->second;
+				std::vector<Swing::Sample> path, drawn;
+				for (auto& x : it->second)
+					if (x.t >= from - 0.05f && x.t <= g_time) path.push_back(follow(x));
+				if (path.size() < 2) continue;
+				if (auto o = map.find(kDrawnBlade | att->GetFormID()); o != map.end())
+					for (auto& x : o->second)
+						if (x.t >= from - 0.05f && x.t <= g_time) drawn.push_back(follow(x));
+				if (skin.empty())
+					for (auto& pc : PiecesOf(root)) {
+						Body* b = GetBody(pc.t.get());
+						if (!b || !PoseOnce(*b)) continue;
+						const auto& M = b->mesh;
+						skin.reserve(skin.size() + M.TriCount());
+						for (std::uint32_t k = 0; k < M.TriCount(); ++k) {
+							const auto a = M.idx[k * 3], c = M.idx[k * 3 + 1], e = M.idx[k * 3 + 2];
+							V3 n = norm(cross(M.pos[c] - M.pos[a], M.pos[e] - M.pos[a]));
+							if (dot(n, M.nrm[a] + M.nrm[c] + M.nrm[e]) < 0.f) n = n * -1.f;
+							skin.push_back({ M.pos[a], M.pos[c], M.pos[e], n });
+						}
+					}
+				if (s.dumpSwings) SwingDump(path, it->second, skin, t0, h, drawn);
+				auto c = Swing::FindAll(path, skin, t0, from, g_time, kLongestCut);
+				if (drawn.size() > 1) {
+					if (c.empty()) {
+						c = Swing::FindAll(drawn, skin, t0, from, g_time, kLongestCut);
+						if (!c.empty()) Dbg("swing: the first-person blade missed the skin - the drawn one is used");
+					} else
+						for (auto& x : c)
+							if (x.kind == Swing::Kind::kStab) {
+								const V3 was = x.centre;
+								Swing::Hole(x, drawn, skin);
+								Dbg("stab: hole moved {:.1f} units, to the drawn blade", len(x.centre - was));
+							}
+				}
+				if (c.empty()) { near_[h] = std::move(path); continue; }
+				const float left = c.front().ended;
+				// what this stay cut already; parts it reached since are new
+				if (std::erase_if(c, [&](const Swing::Cut& x) { return x.t <= ended + 0.005f; }) && c.empty()) { same = true; g_swingEnd[h][key] = left; continue; }
+				if (const float gap = std::fabs(c.front().t - t0); gap < bestGap) { bestGap = gap; cuts = std::move(c); hand = h; }
+			}
+			// the game counted a hit, but the blade as drawn stayed just off the skin
+			if (cuts.empty() && !same)
+				for (int h = 0; h < 2 && cuts.empty(); ++h) {
+					V3 by;
+					if (near_[h].empty() || !Swing::Graze(near_[h], skin, t0 - 0.1f, g_time, 12.f, by)) continue;
+					for (auto& x : near_[h]) { x.grip += by; x.tip += by; }
+					cuts = Swing::FindAll(near_[h], skin, t0, t0 - kSwingWait, g_time, kLongestCut);
+					if (auto e = g_swingEnd[h].find(key); e != g_swingEnd[h].end()) std::erase_if(cuts, [&](const Swing::Cut& x) { return x.t <= e->second + 0.005f; });
+					hand = h;
+					Dbg("swing: the blade passed {:.1f} units off the skin - moved in: {} cut(s)", std::max(0.f, len(by) - 1.5f), cuts.size());
+				}
+			if (cuts.empty()) {
+				if (same) Dbg("swing: the blade has not left the body since its last cut - no new cut");
+				else if (skin.empty()) {
+					// no blade path to try, or a body that cannot be read: say which
+					auto* r3 = att->Get3D(false);
+					auto* wn = r3 ? r3->GetObjectByName(RE::BSFixedString("WEAPON")) : nullptr;
+					auto* eq = att->GetEquippedObject(false);
+					auto* el = att->GetEquippedObject(true);
+					const auto kept = [&](auto& m) { auto it = m.find(att->GetFormID()); return it == m.end() ? std::size_t(0) : it->second.size(); };
+					Dbg("swing: no cut worked out for {} hitting {} - blade places kept {} right, {} left; weapon drawn {}, right '{}', left '{}', weapon node {}, {} body pieces",
+						att->GetName(), vic->GetName(), kept(g_bladeHist), kept(g_bladeHistLeft), att->AsActorState()->IsWeaponDrawn(), eq ? eq->GetName() : "", el ? el->GetName() : "",
+						wn ? fmt::format("radius {:.0f}", wn->worldBound.radius) : std::string("missing"), PiecesOf(root).size());
+				} else {
+					V3 by;
+					for (int h = 0; h < 2; ++h)
+						if (!near_[h].empty()) {
+							const auto& e = near_[h].back();
+							const bool  any = s.debug && Swing::Graze(near_[h], skin, t0 - 0.1f, g_time, 60.f, by);
+							Dbg("swing: the {} blade's path does not cross the skin ({} triangles): nearest {}, blade {:.0f} long, {} places, point now at ({:.0f} {:.0f} {:.0f})", h ? "left" : "right",
+								skin.size(), any ? fmt::format("{:.1f} units", std::max(0.f, len(by) - 1.5f)) : std::string("over 60 units"), len(e.tip - e.grip), near_[h].size(), e.tip.x, e.tip.y, e.tip.z);
+						}
+				}
+				return same ? SwingResult::kSame : SwingResult::kNone;
+			}
+			if (g_swingEnd[hand].size() > 256) g_swingEnd[hand].clear();
+			g_swingEnd[hand][key] = cuts.front().ended;
+			static constexpr const char* kinds[]{ "none", "chop", "slash", "stab" };
+			for (std::size_t i = 0; i < cuts.size(); ++i) {
+				const auto& c = cuts[i];
+				const V3 go = norm(c.vel);
+				Dbg("swing {}/{}: {} hand, {} - touched {:+.0f} ms from the hit, {} steps, {:.0f} units/s ({:.2f} {:.2f} {:.2f}), blade ({:.2f} {:.2f} {:.2f}), skin faces ({:.2f} {:.2f} {:.2f})",
+					i + 1, cuts.size(), hand ? "left" : "right", kinds[int(c.kind)], (c.t - t0) * 1000.f, c.steps, len(c.vel), go.x, go.y, go.z,
+					c.blade.x, c.blade.y, c.blade.z, c.normal.x, c.normal.y, c.normal.z);
+				Dbg("swing {}/{}: cut at ({:.1f} {:.1f} {:.1f}) along ({:.2f} {:.2f} {:.2f}), {:.1f} units long (measured {:.1f}), {:.1f} deep; first touch {:.1f} units from its middle; {} points along the blade's way; victim moved {:.1f} since, decided {:.0f} ms after the hit",
+					i + 1, cuts.size(), c.centre.x, c.centre.y, c.centre.z, c.axis.x, c.axis.y, c.axis.z, c.length, c.measured, c.depth, len(c.first - c.centre), c.line.size(),
+					[&] { const auto* w = at(t0); return w && now ? len(now->at[3].p - w->at[3].p) : 0.f; }(), (g_time - t0) * 1000.f);
+			}
+			return SwingResult::kCut;
+		}
+
+		// VR: a blade that stays in someone moves about in the wound (the body springs back round it, the hand turns): the
+		// hole opens along with it, so that it is always where the blade goes in. Only the skin near the hole is looked at.
+		struct HeldStab
+		{
+			std::uint32_t             att, vic;
+			RE::BSTriShape*           geom;
+			std::int32_t              tri;      // the last hole
+			V3                        bc;
+			std::int32_t              tri0;     // the first
+			V3                        bc0;
+			float                     r, t0;
+			std::vector<std::int32_t> skin{};   // triangles near the first
+			std::uint32_t             tris = 0;
+			int                       holes = 0, told = 0;
+			float                     seen = -1.f;
+		};
+		std::vector<HeldStab> g_heldStabs;
+		void FollowStabs()
+		{
+			constexpr float reach = 12.f, step = 1.f;
+			constexpr int   most = 16;
+			static constexpr float when[]{ 0.1f, 0.4f, 1.f, 2.f };
+			std::erase_if(g_heldStabs, [&](HeldStab& c) {
+				auto* vic = RE::TESForm::LookupByID<RE::Actor>(c.vic);
+				auto  it = g_bodies.find(c.geom);
+				if (g_time - c.t0 > 10.f || !vic || !vic->Get3D(false) || it == g_bodies.end()) return true;
+				Body& b = *it->second;
+				const auto& M = b.mesh;
+				if (c.skin.empty()) {
+					c.tris = std::uint32_t(M.TriCount());
+					if (c.tri < 0 || std::uint32_t(c.tri) >= c.tris) return true;
+					const V3 at = b.rest[M.idx[c.tri * 3]];
+					for (std::uint32_t k = 0; k < c.tris; ++k)
+						if (len(b.rest[M.idx[k * 3]] - at) < reach + 2.f) c.skin.push_back(std::int32_t(k));
+				}
+				if (c.tris != M.TriCount() || !PoseBones(b)) return true;
+				if (b.poseFrame != g_frame)
+					for (auto k : c.skin) PoseTri(b, k);
+				const V3 last = M.Point(c.tri, c.bc), first = M.Point(c.tri0, c.bc0);
+				std::int32_t on = -1;
+				V3           at{};
+				const auto   through = [&](std::uint32_t id) {
+					float best = 1e30f;
+					for (auto* map : { &g_bladeHist, &g_bladeHistLeft }) {
+						auto h = map->find(id);
+						if (h == map->end() || h->second.empty()) continue;
+						const auto& x = h->second.back();
+						const V3    d = x.tip - x.grip;
+						for (auto k : c.skin) {
+							const V3 p0 = M.pos[M.idx[k * 3]], p1 = M.pos[M.idx[k * 3 + 1]], p2 = M.pos[M.idx[k * 3 + 2]];
+							V3 n = cross(p1 - p0, p2 - p0), p;
+							if (dot(n, M.nrm[M.idx[k * 3]]) < 0.f) n = n * -1.f;
+							if (dot(n, d) >= 0.f || !Swing::Cross({ p0, p1, p2, n }, x.grip, x.tip, p)) continue;
+							if (const float l = len(p - last); l < best) { best = l; at = p; on = k; }
+						}
+					}
+					return best;
+				};
+				float off = through(kDrawnBlade | c.att);
+				if (on < 0) off = through(c.att);
+				if (on < 0) {
+					if (g_time - std::max(c.seen, c.t0) < 0.1f) return false;
+					if (c.seen >= 0.f) Dbg("stab: the blade was in for {:.1f} s after the hole was made; {} more along its way, the last {:.1f} units from the first", c.seen - c.t0, c.holes, len(last - first));
+					return true;
+				}
+				c.seen = g_time;
+				if (c.told < int(std::size(when)) && g_time - c.t0 >= when[c.told]) {
+					Dbg("stab: {:.1f} s after the hole was made the blade is {:.1f} units from it ({:.1f} from where it was first)", g_time - c.t0, off, len(at - first));
+					++c.told;
+				}
+				if (off < step || off > 8.f || c.holes >= most || len(at - first) > reach - 2.f) return false;
+				float d2;
+				c.bc = ClosestBary(at, M.pos[M.idx[on * 3]], M.pos[M.idx[on * 3 + 1]], M.pos[M.idx[on * 3 + 2]], d2);
+				c.tri = on;
+				++c.holes;
+				PaintCrater(b, c.tri, c.bc, c.r, false);
+				return false;
+			});
 		}
 
 		// the point of the attacker's blade nearest the victim's body around the moment of the hit
@@ -5209,12 +5653,33 @@ namespace RB::Bodies
 					}
 					continue;
 				}
-				auto wt = g_actorWoundTime.find(victim->GetFormID());
-				if (wt != g_actorWoundTime.end() && g_time - wt->second < 0.4) continue;   // already wounded by this hit (Precision)
 				if (!attacker) continue;
 				// 1) where the attacker's blade actually was
 				V3 pos, vel;
 				float gap;
+				if constexpr (Compat::kVR) {
+					// (a mace bruises what it meets first: one wound, placed the old way)
+					if (s.ownHits && lh.blade) {
+						// not before the blade is out: a long slice goes on well after the game has reported it
+						if (g_time - lh.t0 < kSwingWait && StillCutting(attacker, victim, lh.t0)) { keep.push_back(lh); continue; }
+						std::vector<Swing::Cut> cuts;
+						const auto res = SwingCuts(attacker, victim, lh.t0, lh.heavy, cuts);
+						if (res == SwingResult::kSame) continue;
+						for (auto& c : cuts) {
+							// each is its own cut, not more of the last one
+							g_lastCut.erase(Root(victim->Get3D(false)));
+							g_cutLine = c.line.empty() ? nullptr : &c.line;
+							const bool made = BladeWound(victim, c.centre, c.vel, lh.heavy, true, 6.f, "swing", &c);
+							g_cutLine = nullptr;
+							if (made && c.kind == Swing::Kind::kStab && g_heldStabs.size() < 16)
+								if (auto lw = g_actorLastWound.find(victim->GetFormID()); lw != g_actorLastWound.end())
+									g_heldStabs.push_back({ attacker->GetFormID(), victim->GetFormID(), lw->second.geom, lw->second.tri, lw->second.bc, lw->second.tri, lw->second.bc, StabRadius(c), g_time });
+						}
+						if (res == SwingResult::kCut) continue;
+					}
+				}
+				auto wt = g_actorWoundTime.find(victim->GetFormID());
+				if (wt != g_actorWoundTime.end() && g_time - wt->second < 0.4) continue;   // already wounded by this hit (Precision)
 				if (BladeContact(attacker, victim, lh.t0, pos, vel, gap)) {
 					BladeWound(victim, pos, vel, lh.heavy, lh.blade, gap + 3.f, "blade contact");
 					continue;
@@ -5256,12 +5721,12 @@ namespace RB::Bodies
 			std::vector<RE::Actor*> actors;
 			auto* pc = RE::PlayerCharacter::GetSingleton();
 			auto* cam = RE::PlayerCamera::GetSingleton();
-			if (pc && pc->Get3D(false) && !(cam && cam->IsInFirstPerson())) actors.push_back(pc);
+			if (pc && pc->Get3D(false) && !Compat::FirstPerson(cam)) actors.push_back(pc);
 			else if (pc) actors.push_back(pc);   // still a victim in first person
 			if (auto* pl = RE::ProcessLists::GetSingleton())
 				for (auto& h : pl->highActorHandles)
 					if (auto a = h.get(); a && a->Get3D(false)) actors.push_back(a.get());
-			const bool firstPerson = cam && cam->IsInFirstPerson();
+			const bool firstPerson = Compat::FirstPerson(cam);
 			for (auto* att : actors) {
 				if (att == pc && firstPerson) continue;   // the 3rd-person body doesn't swing in 1st person
 				auto* w = att->GetEquippedObject(false) ? att->GetEquippedObject(false)->As<RE::TESObjectWEAP>() : nullptr;
@@ -5375,7 +5840,7 @@ namespace RB::Bodies
 			// the stump is soaked and bleeds down the body
 			for (auto tri = t0; tri < t1; tri += std::max<std::uint32_t>(1, (t1 - t0) / 40))
 				PaintSplat(*b, std::int32_t(tri), bc, out * -60.f, 2.6f);
-			b->wounds.push_back(MakeWound(best, bc, 2.6f, true, b->rng));
+			b->wounds.push_back(NewWound(best, bc, 2.6f, true, b->rng));
 			b->emits.emplace_back(b->wounds.back().runs.size());
 			b->woundTime.push_back(b->clock);
 			b->wantSheet = true;
@@ -5535,7 +6000,7 @@ namespace RB::Bodies
 			const std::size_t nw = std::min<std::size_t>(5, rim.size());
 			for (std::size_t i = 0; i < nw; ++i) {
 				const std::int32_t t = rim[(i * rim.size()) / nw + std::size_t(b.rng() * float(std::max<std::size_t>(1, rim.size() / nw - 1)))];
-				b.wounds.push_back(MakeWound(t, ctr, 2.2f, true, b.rng));
+				b.wounds.push_back(NewWound(t, ctr, 2.2f, true, b.rng));
 				if (a_band > 0) for (auto& r : b.wounds.back().runs) { r.lifetime *= 1.6f; r.speed *= 1.2f; }   // down the neck, onto the chest
 				b.emits.emplace_back(b.wounds.back().runs.size());
 				b.woundTime.push_back(b.clock);
@@ -5606,7 +6071,7 @@ namespace RB::Bodies
 			}
 			const std::size_t nw = std::min<std::size_t>(5, rim.size());
 			for (std::size_t i = 0; i < nw; ++i) {
-				cb.wounds.push_back(MakeWound(rim[(i * rim.size()) / nw], ctr, 2.6f, true, cb.rng));
+				cb.wounds.push_back(NewWound(rim[(i * rim.size()) / nw], ctr, 2.6f, true, cb.rng));
 				for (auto& r : cb.wounds.back().runs) { r.lifetime *= 1.8f; r.speed *= 1.2f; }
 				cb.emits.emplace_back(cb.wounds.back().runs.size());
 				cb.woundTime.push_back(cb.clock);
@@ -5893,7 +6358,7 @@ namespace RB::Bodies
 			const std::size_t nw = std::min<std::size_t>(5, ring.size());
 			for (std::size_t i = 0; i < nw; ++i) {
 				const std::int32_t t = ring[(i * ring.size()) / nw];
-				b.wounds.push_back(MakeWound(t, ctr, 2.6f, true, b.rng));
+				b.wounds.push_back(NewWound(t, ctr, 2.6f, true, b.rng));
 				// long runs: down the neck and onto the chest (they carry on over the clothes and the next piece)
 				for (auto& r : b.wounds.back().runs) { r.lifetime *= 1.6f; r.speed *= 1.2f; }
 				b.emits.emplace_back(b.wounds.back().runs.size());
@@ -6181,7 +6646,7 @@ namespace RB::Bodies
 			Dbg("stump: blood ring round the cut on '{}' ({} rim triangles)", best->geom->name.c_str(), rim);
 			for (int k = 0; k < 6; ++k)
 				PaintSplat(*best, bt, bbc, c.out * -60.f + V3{ (best->rng() - 0.5f) * 30.f, (best->rng() - 0.5f) * 30.f, -20.f }, 2.4f);
-			best->wounds.push_back(MakeWound(bt, bbc, 2.6f, true, best->rng));
+			best->wounds.push_back(NewWound(bt, bbc, 2.6f, true, best->rng));
 			best->emits.emplace_back(best->wounds.back().runs.size());
 			best->woundTime.push_back(best->clock);
 			best->wantSheet = true;
@@ -6521,7 +6986,7 @@ namespace RB::Bodies
 		bool IsGorePiece(RE::BSGeometry* g)
 		{
 			if (HasGore(g->name.c_str())) return true;
-			auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(g->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
+			auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(g->GetGeometryRuntimeData()));
 			auto* mat = lsp ? static_cast<RE::BSLightingShaderMaterialBase*>(lsp->material) : nullptr;
 			return mat && mat->textureSet && HasGore(mat->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse));
 		}
@@ -6637,7 +7102,7 @@ namespace RB::Bodies
 					std::uint64_t mask = 0;
 					const int np = std::min<int>(rd.numPartitions, 64);
 					for (int i = 0; i < np; ++i)
-						if (rd.partitions[i].editorVisible) mask |= 1ull << i;
+						if (Compat::PartVisible(rd.partitions[i])) mask |= 1ull << i;
 					auto [it, fresh] = g_partWatch.try_emplace(t);
 					it->second.seen = g_time;
 					if (fresh) { it->second.vis = mask; it->second.keep.reset(t); return RE::BSVisit::BSVisitControl::kContinue; }
@@ -6719,7 +7184,7 @@ namespace RB::Bodies
 						g_fistHits.push_back({ e->target->GetHandle(), e->flags.any(RE::TESHitEvent::Flag::kPowerAttack) });
 					return RE::BSEventNotifyControl::kContinue;
 				}
-				LateHit lh{ e->target->GetHandle(), e->cause ? e->cause->GetHandle() : RE::ObjectRefHandle{}, g_time + 0.06f,
+				LateHit lh{ e->target->GetHandle(), e->cause ? e->cause->GetHandle() : RE::ObjectRefHandle{}, g_time + (Compat::kVR ? 0.09f : 0.06f),   // (VR: time for the blade to finish its cut)
 					e->flags.any(RE::TESHitEvent::Flag::kPowerAttack), IsBladeWeapon(w) };
 				lh.t0 = g_time;
 				g_lateHits.push_back(lh);
@@ -6727,6 +7192,32 @@ namespace RB::Bodies
 			}
 		};
 
+#ifdef RB_VR
+		// Skyrim VR draws both eyes side by side in one draw, each relative to its own position adjust. The eye in that
+		// space is the point the eye's view matrix moves to the origin. Render thread, in the draw itself: these are the
+		// matrices the draw uses, whichever camera it is for.
+		bool EyesNow(float (&a_eye)[2][3])
+		{
+			auto* shadow = RE::BSGraphics::RendererShadowState::GetSingleton();
+			if (!shadow) return false;
+			auto& rd = shadow->GetVRRuntimeData();
+			for (unsigned i = 0; i < 2; ++i) {
+				float m[4][4];
+				const auto& view = rd.cameraData.getEye(i).viewMat;
+				static_assert(sizeof(view) == sizeof(m));
+				std::memcpy(m, &view, sizeof(m));
+				for (int x = 0; x < 3; ++x) a_eye[i][x] = -(m[3][0] * m[x][0] + m[3][1] * m[x][1] + m[3][2] * m[x][2]);
+			}
+			static int logged = 0;
+			if (logged < 3) {
+				++logged;
+				const auto a = rd.posAdjust.getEye(0), b = rd.posAdjust.getEye(1);
+				spdlog::info("eyes: left ({:.2f} {:.2f} {:.2f}) at ({:.1f} {:.1f} {:.1f}), right ({:.2f} {:.2f} {:.2f}) at ({:.1f} {:.1f} {:.1f})",
+					a_eye[0][0], a_eye[0][1], a_eye[0][2], a.x, a.y, a.z, a_eye[1][0], a_eye[1][1], a_eye[1][2], b.x, b.y, b.z);
+			}
+			return true;
+		}
+#endif
 	}
 
 	void Install(const std::unordered_set<const RE::BGSTextureSet*>* a_ours)
@@ -6737,32 +7228,32 @@ namespace RB::Bodies
 		if (s.dumpGore)
 			if (auto dir = SKSE::log::log_directory()) Gore::SetDumpDir(dir->string());
 		g_ours = a_ours;
-		if (!REL::Module::IsAE()) {
+		if (!Compat::Supported()) {
 			spdlog::warn("runs: only Skyrim 1.6 (AE) addresses are known - body runs disabled");
 			return;
 		}
-		REL::Relocation<std::uintptr_t> site{ REL::ID(15252), 0x148 };
+		REL::Relocation<std::uintptr_t> site{ Compat::At(15252, 0x1C0480) + Compat::Pick(0x148, 0x14F) };
 		const auto* code = reinterpret_cast<const std::uint8_t*>(site.address());
 		std::int32_t rel;
 		std::memcpy(&rel, code + 1, 4);
 		const auto target = site.address() + 5 + rel;
-		const auto expect = REL::ID(15206).address();
+		const auto expect = Compat::At(15206, 0x1BD540);
 		if (code[0] != 0xE8 || target != expect) {
 			spdlog::error("runs: decal call site not as expected ({:02X}, {:X} vs {:X}) - body runs disabled", code[0], target, expect);
 			return;
 		}
 		SKSE::AllocTrampoline(128);
 		g_addDecal = SKSE::GetTrampoline().write_call<5>(site.address(), AddDecalHook::thunk);
-		REL::Relocation<std::uintptr_t> site2{ REL::ID(15252), 0x18C };
+		REL::Relocation<std::uintptr_t> site2{ Compat::At(15252, 0x1C0480) + Compat::Pick(0x18C, 0x1B0) };
 		const auto* c2 = reinterpret_cast<const std::uint8_t*>(site2.address());
 		std::memcpy(&rel, c2 + 1, 4);
-		if (c2[0] == 0xE8 && site2.address() + 5 + rel == REL::ID(15205).address()) {
+		if (c2[0] == 0xE8 && site2.address() + 5 + rel == Compat::At(15205, 0x1BD240)) {
 			g_addSimple = SKSE::GetTrampoline().write_call<5>(site2.address(), AddSimpleHook::thunk);
 			spdlog::info("world: hooked AddSimpleDecal (splat shapes, wall runs, pools)");
 		} else
 			spdlog::error("world: simple decal call site not as expected - world blood off");
 		// more room for skin decals per actor (vanilla 25)
-		REL::Relocation<std::uint32_t*> perActor{ REL::ID(359370) };
+		REL::Relocation<std::uint32_t*> perActor{ Compat::At(359370, 0x1E70120) };
 		// (only without the red layer: skin decals are drawn as extra copies of the piece, and a cut-up body
 		// carrying 150 of them made the game slow down whenever it was in view)
 		const std::uint32_t was = *perActor;
@@ -6776,13 +7267,18 @@ namespace RB::Bodies
 		if (!impactHooked) {
 			impactHooked = true;
 			REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_ArrowProjectile[0] };
-			ArrowImpactHook::func = vt.write_vfunc(0xBD, ArrowImpactHook::thunk);
+			ArrowImpactHook::func = vt.write_vfunc(Compat::Pick(0xBD, 0xBE), ArrowImpactHook::thunk);
 			spdlog::info("arrows: hooked the arrow impact (point and flight of every arrow that hits someone)");
 		}
 		WoundShader::SetParams(s.woundUnits, s.woundDepth);
-		if (s.drawCuts && REL::Module::IsAE()) CutDraw::Install();
+		// (opened skin is drawn with DrawIndexed only; VR draws both eyes at once with DrawIndexedInstanced)
+		if (s.drawCuts && Compat::kVR) spdlog::warn("cuts: bDrawCuts is not available in VR");
+		else if (s.drawCuts && REL::Module::IsAE()) CutDraw::Install();
+#ifdef RB_VR
+		WoundShader::SetEyeSource(&EyesNow);
+#endif
 		if (!WoundShader::Active())
-			if (auto* rd = RE::BSGraphics::Renderer::GetRendererData(); rd && rd->forwarder && rd->context)
+			if (auto* rd = Compat::RendererData(); rd && rd->forwarder && rd->context)
 				WoundShader::LateHook(rd->forwarder, rd->context);
 		static HitSink sink;
 		if (auto* src = RE::ScriptEventSourceHolder::GetSingleton()) {
@@ -6860,6 +7356,7 @@ namespace RB::Bodies
 		// referenceCamera at +0, posAdjust at +0x260).
 		void UpdateEye()
 		{
+			if (Compat::kVR) return;   // (two eyes, read at each draw: EyesNow)
 			auto* cam = RE::Main::WorldRootCamera();
 			if (!cam) return;
 			const auto cw = cam->world.translate;
@@ -6936,7 +7433,7 @@ namespace RB::Bodies
 				if (frame > 40.0) ++slow;
 				// the frame just measured ran the previous update (prevRB) and the hooks since
 				const double held = prevRB + hooks;
-				if (had && (frame > 20.0 || held > 6.0)) {
+				if (had && (frame > (Compat::kVR ? 30.0 : 20.0) || held > 6.0)) {   // (VR at half rate: 22 ms is an ordinary frame)
 					if (frame > 40.0 || logged < 60) {   // (frames over 40 ms always; the rest at most 60 lines each 30 s)
 						++logged;
 						spdlog::info("perf: frame {:.0f} ms, Real Blood {:.1f} ms ({} bodies):{}{}", frame, held, prevBodies, prevBr,
@@ -7004,7 +7501,7 @@ namespace RB::Bodies
 				NoteTaken(fr, *b, t, bc, V3{ fh.fwd.y, -fh.fwd.x, 0.35f }, RealBloodAPI::kSplit, 1.8f, 0.42f);
 			// harder punches split the skin and bleed
 			if (fh.stage >= 2 || b->rng() < (fh.stage == 1 ? 0.35f : 0.12f)) {
-				b->wounds.push_back(MakeWound(t, bc, fh.stage >= 3 ? 2.6f : 1.6f, false, b->rng));
+				b->wounds.push_back(NewWound(t, bc, fh.stage >= 3 ? 2.6f : 1.6f, false, b->rng));
 				b->emits.emplace_back(b->wounds.back().runs.size());
 				b->woundTime.push_back(b->clock);
 				b->pending.push_back({ RunPoint{ t, bc, 1.f, 0.f }, RunPoint{ t, bc, 1.f, 0.f }, fh.stage >= 3 ? 0.5f : 0.3f, true });
@@ -7015,6 +7512,7 @@ namespace RB::Bodies
 		g_faceHits.clear();
 		g_prof.Mark("faces");
 		RecordBlades();
+		if (!g_heldStabs.empty()) FollowStabs();
 		g_prof.Mark("blades");
 		ProcessHits();
 		g_prof.Mark("hits");
@@ -7110,7 +7608,7 @@ namespace RB::Bodies
 			if (b.sheet && !b.pendingCraters.empty()) {
 				auto pc = std::move(b.pendingCraters);
 				b.pendingCraters.clear();
-				for (auto& c : pc) PaintCrater(b, c.tri, c.bc, c.r);
+				for (auto& c : pc) PaintCrater(b, c.tri, c.bc, c.r, c.spatter);
 			}
 			if (b.sheet && !b.pendingCuts.empty()) {
 				// (each cut whole, in one pass, so its gash stays continuous; the rest wait once the frame is spent)

@@ -136,7 +136,7 @@
 			auto* sh = b.sheet.get();
 			if (!sh || b.pendingScars.empty()) return;
 			const auto t0 = std::chrono::steady_clock::now();
-			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(b.geom->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
+			auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(b.geom->GetGeometryRuntimeData()));
 			const auto nrm = Scars::SmoothNormals(b.rest, b.mesh.idx, b.mesh.weld);
 			const Scars::Skin sk{ b.rest, b.mesh.idx, b.uv, nrm };
 			V3 tint{ 0.55f, 0.51f, 0.48f };
@@ -178,7 +178,7 @@
 				if (HasText(t->name.c_str(), no)) return false;
 			if (IsSkinPiece(t)) return true;
 			if (feat != 4 && feat != 5) return false;
-			auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(t->GetGeometryRuntimeData().properties[RE::BSGeometry::States::kEffect].get());
+			auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(Compat::ShaderProp(t->GetGeometryRuntimeData()));
 			auto* mat = lsp ? static_cast<RE::BSLightingShaderMaterialBase*>(lsp->material) : nullptr;
 			const char* d = mat && mat->textureSet ? mat->textureSet->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
 			for (auto* no : { "mouth", "eye", "brow", "lash", "teeth", "tongue", "hair", "beard" })

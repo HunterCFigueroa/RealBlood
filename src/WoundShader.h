@@ -16,6 +16,9 @@ namespace RB::WoundShader
 	void SetParams(float a_maxDepth, bool a_enabled);
 	// the eye in the GPU's world space (camera world position minus the renderer's position offset)
 	void SetEye(float a_x, float a_y, float a_z);
+	// Skyrim VR: asked in every wound draw for both eyes (left, right), in the same space; false: at its origin
+	using EyeSource_t = bool (*)(float (&a_eye)[2][3]);
+	void SetEyeSource(EyeSource_t a_source);
 	bool Active();
 	// if device creation could not be watched: hook the live renderer now (shaders made later are still seen)
 	void LateHook(void* a_device, void* a_context);

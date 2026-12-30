@@ -7,6 +7,7 @@
 #include <SKSE/SKSE.h>
 #include "Bodies.h"
 #include "WoundShader.h"
+#include "Compat.h"
 #include <spdlog/async.h>
 #include <spdlog/sinks/basic_file_sink.h>
 
@@ -35,7 +36,7 @@ namespace RB
     {
         if (!a_geo) return -2;
         auto& rd = a_geo->GetGeometryRuntimeData();
-        auto* prop = rd.properties[RE::BSGeometry::States::kEffect].get();
+        auto* prop = Compat::ShaderProp(rd);
         auto* lsp = netimmerse_cast<RE::BSLightingShaderProperty*>(prop);
         if (!lsp || !lsp->material) return -1;
         return static_cast<int>(lsp->material->GetFeature());
@@ -142,7 +143,7 @@ namespace RB
         Attach::func = vtbl.write_vfunc(0x26, Attach::thunk);
         Update::func = vtbl.write_vfunc(0x28, Update::thunk);
         SKSE::log::info("hooked BSTempEffectGeometryDecal (dtor, Initialize, Attach, Update)");
-        PlayerUpdate::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(0xAD, PlayerUpdate::thunk);
+        PlayerUpdate::func = REL::Relocation<std::uintptr_t>{ RE::VTABLE_PlayerCharacter[0] }.write_vfunc(Compat::Pick(0xAD, 0xAF), PlayerUpdate::thunk);
         Bodies::Install(&g_skinOnly);
     }
 
@@ -191,7 +192,7 @@ namespace RB
 }
 
 // for other plugins (src/RealBloodAPI.h)
-extern "C" __declspec(dllexport) std::uint32_t RealBlood_ApiVersion() { return REL::Module::IsAE() ? RealBloodAPI::kVersion : 0; }
+extern "C" __declspec(dllexport) std::uint32_t RealBlood_ApiVersion() { return RB::Compat::Supported() ? RealBloodAPI::kVersion : 0; }
 extern "C" __declspec(dllexport) std::uint32_t RealBlood_GetWounds(std::uint32_t a_actor, RealBloodAPI::Scar* a_out, std::uint32_t a_max) { return RB::Bodies::TakenWounds(a_actor, a_out, a_max); }
 extern "C" __declspec(dllexport) void          RealBlood_SetScars(std::uint32_t a_actor, const RealBloodAPI::Scar* a_scars, std::uint32_t a_count) { RB::Bodies::SetScars(a_actor, a_scars, a_count); }
 extern "C" __declspec(dllexport) void          RealBlood_ClearScars() { RB::Bodies::ClearScars(); }
@@ -210,7 +211,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
     SKSE::log::info("Real Blood 0.9.38 loading");
     // Real Blood's runs, cuts and wound shader are hooked at addresses known only for Skyrim 1.6 (Anniversary Edition).
     // Without them there is little of it left, so on 1.5.97 it stays off (0.9.32 to 0.9.35 ran there without them).
-    if (!REL::Module::IsAE()) {
+#ifdef RB_VR
+    SKSE::log::info("Skyrim VR port");
+    if (!RB::Compat::Supported()) {
+        SKSE::log::warn("this build of Real Blood needs Skyrim VR 1.4.15; this game is {} - Real Blood is off", REL::Module::get().version().string());
+        return true;
+    }
+#endif
+    if (!RB::Compat::Supported()) {
         SKSE::log::warn("Real Blood needs Skyrim 1.6 (Anniversary Edition); this game is {} - Real Blood is off",
             REL::Module::get().version().string());
         SKSE::GetMessagingInterface()->RegisterListener([](SKSE::MessagingInterface::Message* a_msg) {
